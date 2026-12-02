@@ -316,6 +316,54 @@ export function compose(note, callbacks, draftKey) {
   refreshDraft(true);
   (code && !applied ? code : message).focus();
 }
+
+export function composeReply(note, post, draftKey) {
+  const body = dialog("Reply to comment", "popover");
+  body.append(el("code", labelPath(note.path)));
+  if (note.body) body.append(el("p", note.body));
+  appendReplies(body, note);
+  const authors = draftStorage("reply-author", "user");
+  const drafts = draftStorage("reply", draftKey);
+  const draft = drafts.load();
+  const name = el("input");
+  name.type = "text";
+  name.autocomplete = "name";
+  name.maxLength = 120;
+  name.value = draft?.author ?? authors.load() ?? "";
+  const author = el("label", "Author", "reply-author");
+  author.append(name);
+  body.append(author);
+  const message = inputArea(body, "Reply", draft?.body ?? "", 3);
+  name.oninput = message.oninput = () => {
+    drafts.write(message.value ? { author: name.value, body: message.value } : null);
+  };
+
+  const cancel = action("Cancel", close);
+  const topClose = dlg().querySelector(".dialog-top button");
+  const send = action("Post reply", async () => {
+    cancel.disabled = topClose.disabled = true;
+    name.readOnly = message.readOnly = true;
+    try {
+      await post(name.value, message.value);
+      authors.write(name.value.trim());
+      drafts.write(null);
+      close();
+    } finally {
+      cancel.disabled = topClose.disabled = false;
+      name.readOnly = message.readOnly = false;
+    }
+  }, "primary");
+  dlg().oncancel = (event) => {
+    if (send.disabled) event.preventDefault();
+  };
+  dlg().onkeydown = (event) => {
+    if (event.ctrlKey && event.key === "Enter") {
+      event.preventDefault();
+      send.click();
+    }
+  };
+  (name.value ? message : name).focus();
+}
 export function preview(drafts, copy, save, draftKey) {
   const body = dialog("Markdown preview", "preview");
   const label = el("label", null, "preview-filter"),

@@ -63,13 +63,13 @@ Open the checkout in Branchline and leave comments on the agent's changes. Start
 branchline --mcp /path/to/checkout --port 8765
 ```
 
-The endpoint is `http://127.0.0.1:8765/mcp`. On Windows, run `branchline.exe --mcp C:\code\my-repository --port 8765`. Run the desktop and MCP server as the same user and on the same platform so they share the review database.
+The endpoint is `http://127.0.0.1:8765/mcp`. On Windows, run `branchline.exe --mcp C:\code\my-repository --port 8765`. For a native checkout, run the desktop and MCP server as the same user on the same platform. For a WSL checkout shared with Windows, run Branchline MCP in the checkout's WSL distribution.
 
 When you open a checkout in the desktop app, Branchline checks the configured port. It reuses an existing Branchline MCP server or starts one in the background. The server stays running when you close the desktop windows. Every checkout you open is added to the running server and appears in `list_repositories` immediately. This works with native Windows paths, WSL UNC paths in the Windows app, and Linux paths (including `/mnt/c/...`) in the WSL app. Automatically added checkouts stay available until the server stops. Set `"mcp_auto_start": false` in Branchline's `config.json` to start the server manually.
 
 The desktop footer shows the configured MCP port and whether the server is running. Hover over the indicator for the endpoint and, once the server recognizes the checkout, its exact `repoId`. **MCP client active** means a client sent a request in the last minute. When the desktop app and server run in WSL, a Windows MCP client can connect to the WSL server through localhost. Its comments and suggestions go into the WSL review database and appear in the desktop app.
 
-If you reviewed a WSL checkout in the native Windows desktop, connect it to the port of the Branchline MCP server running in that WSL distribution. Open **Comments** and choose **Push to WSL MCP**. This copies all saved threads for the checkout, including resolved threads, into the WSL review database. Another push adds new threads and preserves changes already made to the copies in WSL.
+When the native Windows desktop opens a WSL checkout, it uses the review database served by Branchline MCP in that WSL distribution. Use the same configured MCP port in both apps. Windows displays new WSL and agent comments automatically. New Windows comments are sent as you save them. Edits, resolution, deletion, and suggestion application use the shared WSL review. The first connection imports existing Windows comments once. If the server is offline, new Windows comments are saved locally and sent on reconnect. Changes to shared threads require a connection.
 
 One endpoint can serve multiple checkouts and agents. Pass checkout paths as separate arguments, or configure names in Branchline's `config.json` and start with `branchline --mcp`.
 
@@ -92,7 +92,7 @@ Pass `--port`, set `BRANCHLINE_MCP_PORT`, or add `"mcp_port": 8765` to Branchlin
 1. The agent calls `list_repositories` to choose the checkout, then calls `list_comments` with `{"status":"open","repoId":"api"}`, using the ID returned for that checkout. When only one checkout is configured, `repoId` is optional. If `nextAfterId` is present and non-null, pass it back as `afterId` to read the next page.
 2. The agent uses `get_comment` with the comment ID to read the thread, saved excerpt, and any current match. It can use `get_repository`, `list_changes`, and `get_patch` to inspect the checkout before making edits with its coding tools.
 3. The agent calls `reply_to_comment` with `id`, `author`, and `body` to record what changed and how it was verified. Add `"resolved":true` to resolve in the same operation. Omit it to keep the thread's current status. Use `set_comment_resolved` to resolve or reopen separately.
-4. Branchline updates replies and status changes automatically. Resolved threads are under **Comments → Resolved** or **All**. Replies also appear in Markdown exports.
+4. Branchline updates replies and status changes automatically. Reviewers can choose **Reply** on an inline thread or select a thread and choose **Reply** in the Comments panel. Agents see those replies through MCP. Resolved threads are under **Comments → Resolved** or **All**. Replies also appear in Markdown exports.
 
 ### Have an agent review a branch
 

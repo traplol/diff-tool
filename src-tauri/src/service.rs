@@ -1,6 +1,7 @@
 use crate::{
     config::{self, Layout, RepoSettings, Settings},
     git::{self, Change, Comparison, Repository, WORKTREE},
+    mcp::live_review::{ApplySelection, Client as WslReview, Operation as ReviewOperation},
     review::{self, Store},
     suggestions, tracking,
 };
@@ -74,6 +75,11 @@ pub enum Request {
         body: String,
         suggestion: Option<String>,
     },
+    Reply {
+        id: i64,
+        author: String,
+        body: String,
+    },
     Resolve {
         id: i64,
         value: bool,
@@ -104,6 +110,8 @@ struct Session {
     search_comparisons: crate::search::PreparedComparisons,
     notes: Vec<Value>,
     locations: BTreeMap<i64, Vec<Value>>,
+    wsl_review: Option<WslReview>,
+    review_warning: Option<String>,
 }
 
 fn pairs(repo: &Repository, stack: &[String]) -> Vec<Pair> {
@@ -216,6 +224,99 @@ pub(crate) fn open_stack(repo: &Repository, saved: &RepoSettings) -> Result<Vec<
     })
 }
 
+fn review_locations(
+    repo: &Repository,
+    stack: &[String],
+    comparison: Option<&Comparison>,
+    notes: &[Value],
+) -> review::Locations {
+    let mut result = tracking::locate_notes(repo, stack, comparison, notes);
+    if let Some(c) = comparison {
+        for note in notes {
+            let Some(id) = note["id"].as_i64() else {
+                continue;
+            };
+            if let Some(f) = c
+                .files
+                .iter()
+                .find(|f| review::note_matches_file(c, f, note))
+            {
+                let locations = result.entry(id).or_default();
+                if !locations
+                    .iter()
+                    .any(|d| d["left"] == c.left && d["right"] == c.right)
+                {
+                    locations.push(tracking::location_for(c, f, note));
+                }
+            }
+        }
+    }
+    result
+}
+
+fn apply_located_suggestion(
+    store: &mut Store,
+    repo: &Repository,
+    c: &Comparison,
+    f: &Change,
+    original: &Value,
+    saved: &Value,
+    locations: &review::Locations,
+) -> Result<(), String> {
+    if original["suggestion"] != saved["suggestion"] {
+        return Err("The suggestion changed. Reopen it first.".into());
+    }
+    let id = suggestion_id(original)?;
+    let dest = locations
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .find(|d| {
+            d["left"] == c.left
+                && d["right"] == c.right
+                && d["path"] == f.path
+                && d["group"] == f.group
+        })
+        .ok_or("This suggestion has no verified location in the selected file.")?;
+    let mut anchor = saved.clone();
+    anchor["new"] = dest["new"].clone();
+    anchor["old"] = dest["old"].clone();
+    suggestions::apply(store, repo, c, f, saved, &anchor)
+}
+
+fn suggestion_id(original: &Value) -> Result<i64, String> {
+    original["id"]
+        .as_i64()
+        .ok_or_else(|| "Choose a saved suggestion.".into())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_live_suggestion(
+    store: &mut Store,
+    repo: &Repository,
+    selection: ApplySelection,
+) -> Result<(), String> {
+    let c = git::compare(repo, &selection.pair[0], &selection.pair[1])?;
+    let f = c
+        .files
+        .iter()
+        .find(|f| f.path == selection.path && f.group == selection.group)
+        .filter(|f| review::file_version(f) == selection.file_version)
+        .filter(|_| {
+            c.base == selection.base && c.head == selection.head && c.left_tip == selection.left_tip
+        })
+        .ok_or("The selected patch changed. Refresh the review before applying.")?;
+    let id = suggestion_id(&selection.original)?;
+    let note = store.note(repo, id)?.ok_or("Suggestion was removed.")?;
+    let locations = review_locations(
+        repo,
+        &selection.stack,
+        Some(&c),
+        std::slice::from_ref(&note),
+    );
+    apply_located_suggestion(store, repo, &c, f, &selection.original, &note, &locations)
+}
+
 impl Session {
     fn comparison(&self) -> Result<&Comparison, String> {
         self.current
@@ -231,38 +332,39 @@ impl Session {
                 .ok_or("The selected file has changed. Refresh and try again.")?,
         ))
     }
-    fn reload_notes(&mut self, store: &Store) -> Result<Value, String> {
-        self.update_notes(store.notes(&self.repo)?)
-    }
-    fn update_notes(&mut self, notes: Vec<Value>) -> Result<Value, String> {
-        self.notes = notes;
-        self.locations = tracking::locate_notes(
-            &self.repo,
-            &self.stack,
-            self.current.as_deref(),
-            &self.notes,
-        );
-        if let Some(c) = &self.current {
-            for note in &self.notes {
-                let Some(id) = note["id"].as_i64() else {
-                    continue;
-                };
-                if let Some(f) = c
-                    .files
-                    .iter()
-                    .find(|f| review::note_matches_file(c, f, note))
-                {
-                    let locations = self.locations.entry(id).or_default();
-                    if !locations
-                        .iter()
-                        .any(|d| d["left"] == c.left && d["right"] == c.right)
-                    {
-                        locations.push(tracking::location_for(c, f, note));
-                    }
+    fn refresh_notes(&mut self, store: &Store, new_comparison: bool) -> Result<Value, String> {
+        let latest = if let Some(shared) = &mut self.wsl_review {
+            match shared.refresh(store, &self.repo) {
+                Ok((notes, warning)) => {
+                    self.review_warning = warning;
+                    Some(notes)
+                }
+                Err(error) => {
+                    self.review_warning = Some(error);
+                    None
                 }
             }
+        } else {
+            Some(store.notes(&self.repo)?)
+        };
+        let changed = latest.is_some_and(|notes| {
+            if notes == self.notes {
+                return false;
+            }
+            self.notes = notes;
+            true
+        });
+        if new_comparison || changed {
+            self.locations = review_locations(
+                &self.repo,
+                &self.stack,
+                self.current.as_deref(),
+                &self.notes,
+            );
         }
-        Ok(json!({"notes":self.notes,"locations":self.locations}))
+        Ok(
+            json!({"notes":self.notes,"locations":self.locations,"review_warning":self.review_warning}),
+        )
     }
     fn load(
         repo: Repository,
@@ -270,19 +372,31 @@ impl Session {
         pair: Pair,
         store: &Store,
         token: u64,
+        previous: Option<&Session>,
     ) -> Result<(Self, Value), String> {
+        let previous = previous.filter(|previous| previous.repo.root == repo.root);
+        let wsl_review = previous
+            .and_then(|s| s.wsl_review.clone())
+            .or_else(|| WslReview::for_checkout(&repo.root));
+        let notes = if wsl_review.is_some() {
+            previous.map_or_else(Vec::new, |s| s.notes.clone())
+        } else {
+            Vec::new()
+        };
         let mut next = Self {
             repo,
             stack,
             current: None,
             search_comparisons: Default::default(),
-            notes: vec![],
+            notes,
             locations: BTreeMap::new(),
+            wsl_review,
+            review_warning: None,
         };
         let result = git::compare(&next.repo, &pair[0], &pair[1]);
         let error = result.as_ref().err().cloned();
         next.current = result.ok().map(Arc::new);
-        next.reload_notes(store)?;
+        next.refresh_notes(store, true)?;
         let viewed = next
             .current
             .as_ref()
@@ -291,11 +405,15 @@ impl Session {
             .unwrap_or_default();
         let response = json!({"snapshot":token,"repo":next.repo,"stack":next.stack,"pair":pair,
             "comparison":next.current.as_deref(),"notes":next.notes,"locations":next.locations,"viewed":viewed,
-            "error":error});
+            "error":error,"live_wsl_review":next.wsl_review.is_some(),"review_warning":next.review_warning});
         Ok((next, response))
     }
     fn export(&self, store: Option<&Store>, entire: bool) -> Result<Value, String> {
-        let saved = store.and_then(|s| s.notes(&self.repo).ok());
+        let saved = if self.wsl_review.is_some() {
+            (store.is_some() && self.review_warning.is_none()).then(|| self.notes.clone())
+        } else {
+            store.and_then(|s| s.notes(&self.repo).ok())
+        };
         let cached = saved.is_none();
         let all_notes = saved.unwrap_or_else(|| {
             self.notes
@@ -431,7 +549,8 @@ impl Workspace {
                 _ => choices[0].clone(),
             };
             let token = self.snapshot + 1;
-            let (session, mut data) = Session::load(repo, stack, pair, store, token)?;
+            let (session, mut data) =
+                Session::load(repo, stack, pair, store, token, self.session.as_ref())?;
             data["width"] = json!(settings.sidebar_width.unwrap_or(320));
             data["diff_layout"] = json!(settings.diff_layout);
             data["config_warning"] = json!(warning);
@@ -449,11 +568,7 @@ impl Workspace {
             .ok_or("Open a Git repository first.")?;
         match request {
             Request::RefreshNotes => {
-                let notes = store.notes(&s.repo)?;
-                if notes != s.notes {
-                    return s.update_notes(notes);
-                }
-                return Ok(json!({"notes": s.notes, "locations": s.locations}));
+                return s.refresh_notes(store, false);
             }
             Request::Compare { pair } => {
                 if !pairs(&s.repo, &s.stack).contains(&pair) {
@@ -465,6 +580,7 @@ impl Workspace {
                     pair,
                     store,
                     self.snapshot + 1,
+                    Some(s),
                 )?;
                 *s = next;
                 self.snapshot += 1;
@@ -479,8 +595,14 @@ impl Workspace {
                     return Err("Choose a base and at least one distinct head.".into());
                 }
                 let pair = pairs(&s.repo, &refs)[0].clone();
-                let (next, data) =
-                    Session::load(s.repo.clone(), refs, pair, store, self.snapshot + 1)?;
+                let (next, data) = Session::load(
+                    s.repo.clone(),
+                    refs,
+                    pair,
+                    store,
+                    self.snapshot + 1,
+                    Some(s),
+                )?;
                 let path = config_path
                     .map(PathBuf::from)
                     .map_or_else(config::path, Ok)?;
@@ -543,7 +665,12 @@ impl Workspace {
                 store.set_viewed(&s.repo, c, f, value)?;
                 return Ok(Value::Null);
             }
-            Request::Export { entire } => return s.export(Some(store), entire),
+            Request::Export { entire } => {
+                if s.wsl_review.is_some() {
+                    s.refresh_notes(store, false)?;
+                }
+                return s.export(Some(store), entire);
+            }
             Request::Create {
                 file,
                 rows,
@@ -574,7 +701,10 @@ impl Workspace {
                 } else if body.trim().is_empty() {
                     return Err("Enter a comment.".into());
                 }
-                store.save(&s.repo, &note, None)?;
+                let id = store.save(&s.repo, &note, None)?;
+                if let Some(shared) = &mut s.wsl_review {
+                    shared.queue_push(id);
+                }
             }
             Request::Edit {
                 original,
@@ -594,49 +724,65 @@ impl Workspace {
                 } else if body.trim().is_empty() {
                     return Err("Enter a comment.".into());
                 }
-                store.save(&s.repo, &edited, Some(&original))?;
+                if let Some(shared) = &s.wsl_review {
+                    shared.change(ReviewOperation::Edit {
+                        note: edited,
+                        original,
+                    })?;
+                } else {
+                    store.save(&s.repo, &edited, Some(&original))?;
+                }
+            }
+            Request::Reply { id, author, body } => {
+                if let Some(shared) = &s.wsl_review {
+                    shared.change(ReviewOperation::Reply { id, author, body })?;
+                } else {
+                    store.reply(&s.repo, id, &author, &body, None)?;
+                }
             }
             Request::Resolve { id, value } => {
-                if !store.set_resolved(&s.repo, id, value)? {
+                if let Some(shared) = &s.wsl_review {
+                    shared.change(ReviewOperation::Resolve { id, value })?;
+                } else if !store.set_resolved(&s.repo, id, value)? {
                     return Err("This comment was deleted. Refresh the review.".into());
                 }
             }
             Request::Delete { id } => {
-                store.delete(&s.repo, id)?;
+                if let Some(shared) = &s.wsl_review {
+                    shared.change(ReviewOperation::Delete { id })?;
+                } else {
+                    store.delete(&s.repo, id)?;
+                }
             }
             Request::Apply { file, original } => {
                 let (c, f) = s.file(file)?;
-                let id = original["id"]
-                    .as_i64()
-                    .ok_or("Choose a saved suggestion.")?;
-                let saved = s
-                    .notes
-                    .iter()
-                    .find(|n| n["id"] == id)
-                    .ok_or("Suggestion was removed.")?;
-                if original["suggestion"] != saved["suggestion"] {
-                    return Err("The suggestion changed. Reopen it first.".into());
+                if let Some(shared) = &s.wsl_review {
+                    shared.change(ReviewOperation::Apply {
+                        selection: Box::new(ApplySelection {
+                            stack: s.stack.clone(),
+                            pair: [c.left.clone(), c.right.clone()],
+                            left_tip: c.left_tip.clone(),
+                            base: c.base.clone(),
+                            head: c.head.clone(),
+                            path: f.path.clone(),
+                            group: f.group.clone(),
+                            file_version: review::file_version(f),
+                            original,
+                        }),
+                    })?;
+                } else {
+                    let id = suggestion_id(&original)?;
+                    let saved = s
+                        .notes
+                        .iter()
+                        .find(|n| n["id"] == id)
+                        .ok_or("Suggestion was removed.")?;
+                    apply_located_suggestion(store, &s.repo, c, f, &original, saved, &s.locations)?;
                 }
-                let dest = s
-                    .locations
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .find(|d| {
-                        d["left"] == c.left
-                            && d["right"] == c.right
-                            && d["path"] == f.path
-                            && d["group"] == f.group
-                    })
-                    .ok_or("This suggestion has no verified location in the selected file.")?;
-                let mut anchor = saved.clone();
-                anchor["new"] = dest["new"].clone();
-                anchor["old"] = dest["old"].clone();
-                suggestions::apply(store, &s.repo, c, f, saved, &anchor)?;
             }
             Request::Open { .. } | Request::Width { .. } | Request::Layout { .. } => unreachable!(),
         }
-        s.reload_notes(store)
+        s.refresh_notes(store, false)
     }
 }
 

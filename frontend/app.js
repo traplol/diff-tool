@@ -15,6 +15,7 @@ import {
   button,
   commentStatus,
   compose,
+  composeReply,
   details,
   preview,
   refreshOpenComment,
@@ -268,7 +269,6 @@ async function changeWorkspace(op, args, { deferFile = false } = {}) {
     $("scope").options[0].text = localScope(state)
       ? "Working tree"
       : "Current stack";
-    $("push-comments").hidden = !state.can_push_comments;
     $("export").disabled = false;
     $("refresh").disabled = false;
     for (const b of $("nav").querySelectorAll("button")) b.disabled = false;
@@ -282,7 +282,7 @@ async function changeWorkspace(op, args, { deferFile = false } = {}) {
     );
     fileIndex = keep ?? ids[0] ?? -1;
     await navigate(local && tab === "Commits" ? "Changes" : tab, { deferFile });
-    const warning = [state.error, state.config_warning, state.mcp_warning]
+    const warning = [state.error, state.config_warning, state.mcp_warning, state.review_warning]
       .filter(Boolean)
       .join(" · ");
     status(warning || "Comparison up to date", !!warning);
@@ -302,25 +302,6 @@ function refresh() {
   if (state)
     return changeWorkspace("open", { path: state.repo.root, pair: state.pair });
 }
-on("push-comments", async () => {
-  const button = $("push-comments");
-  const checkout = state.repo.root;
-  button.disabled = true;
-  status("Pushing comments to WSL MCP…");
-  try {
-    const { added, existing } = await invoke("mcp_push_comments", { checkout });
-    if (state.repo.root === checkout) {
-      status(
-        added || existing
-          ? `Pushed ${added} · ${existing} previously pushed`
-          : "No saved comments to push",
-      );
-      refreshMcpStatus();
-    }
-  } finally {
-    button.disabled = false;
-  }
-});
 function selectPair(i) {
   const pair = pairs(state.stack, state.repo.checkout)[i]?.[1];
   if (pair) return changeWorkspace("compare", { pair });
@@ -637,7 +618,14 @@ async function update(op, args, snapshot = state.snapshot) {
     editor?.setNotes(fileNotes(state, currentFile()));
     chromeCounts();
     if (tab === "Comments") renderComments();
-    status(op === "delete" ? "Comment deleted" : "Review saved");
+    if (changed.review_warning) {
+      status(
+        op === "create" ? `Saved on Windows. ${changed.review_warning}` : changed.review_warning,
+        true,
+      );
+    } else {
+      status(op === "reply" ? "Reply posted" : op === "delete" ? "Comment deleted" : "Review saved");
+    }
   } finally {
     editLock = false;
   }
@@ -650,6 +638,10 @@ async function refreshNotes() {
   try {
     const result = await request("refresh_notes", {}, current.snapshot);
     if (state !== current || loading || editLock || state.notes !== previousNotes) return;
+    if (result.review_warning !== current.review_warning) {
+      status(result.review_warning || "WSL review connected", !!result.review_warning);
+      current.review_warning = result.review_warning;
+    }
     if (JSON.stringify(result.notes) === JSON.stringify(previousNotes)) return;
     for (const note of result.notes) {
       if (folds.get(note.id) === !!note.resolved) folds.delete(note.id);
@@ -667,7 +659,11 @@ async function refreshNotes() {
 }
 function editNote(note) {
   const snapshot = state.snapshot;
-  const draftKey = JSON.stringify([state.repo.root, "edit", note.id]);
+  const draftKey = JSON.stringify([
+    state.repo.root,
+    state.live_wsl_review ? "wsl-edit" : "edit",
+    note.id,
+  ]);
   compose(
     note,
     {
@@ -678,10 +674,16 @@ function editNote(note) {
     draftKey,
   );
 }
+function replyToNote(note) {
+  const snapshot = state.snapshot;
+  const key = JSON.stringify([state.repo.root, state.live_wsl_review, note.id]);
+  composeReply(note, (author, body) => update("reply", { id: note.id, author, body }, snapshot), key);
+}
 async function noteAction(action, projected) {
   const note = state.notes.find((n) => n.id === projected.id);
   if (!note) throw Error("This comment has been removed.");
   if (action === "edit") return editNote(note);
+  if (action === "reply") return replyToNote(note);
   if (action === "apply") {
     await update("apply", { original: note, file: fileIndex });
     await refresh();
@@ -791,6 +793,7 @@ function renderComments() {
       row.classList.toggle("selected", Number(row.dataset.id) === id);
     const n = rows.find((n) => n.id === id);
     $("open-comment").disabled = !n;
+    $("reply-comment").disabled = !n;
     $("show-diff").disabled = !n;
     $("toggle-resolved").disabled = !n;
     $("toggle-resolved").textContent = n?.resolved ? "Reopen" : "Resolve";
@@ -1058,6 +1061,10 @@ on("toggle-resolved", () => {
 on("open-comment", () => {
   const n = state.notes.find((n) => n.id === selectedNote);
   if (n) editNote(n);
+});
+on("reply-comment", () => {
+  const n = state.notes.find((n) => n.id === selectedNote);
+  if (n) replyToNote(n);
 });
 on("show-diff", () => {
   const n = state.notes.find((n) => n.id === selectedNote);

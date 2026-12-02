@@ -281,6 +281,11 @@ def exercise(d, repo, screenshot):
     d.fill("dialog textarea", "Confirm the metrics capacity")
     d.click("#dialog-actions button", "Save", False)
     d.expect_text(ACTIVE, "Confirm the metrics capacity")
+    d.click(f"{NOTES} button", "Reply")
+    d.fill(".reply-author input", "Reviewer")
+    d.fill("dialog textarea", "I checked the capacity.")
+    d.click("#dialog-actions button", "Post reply")
+    d.expect_text(ACTIVE, "I checked the capacity.")
     if screenshot:
         screenshot.parent.mkdir(parents=True, exist_ok=True)
         screenshot.write_bytes(base64.b64decode(d.call("GET", "/screenshot")))

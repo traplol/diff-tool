@@ -74,21 +74,6 @@ async fn mcp_status(checkout: Option<String>) -> Result<mcp::desktop::Status, St
 }
 
 #[tauri::command]
-async fn mcp_push_comments(checkout: String) -> Result<mcp::desktop::CommentPushResult, String> {
-    #[cfg(windows)]
-    {
-        tauri::async_runtime::spawn_blocking(move || mcp::desktop::push_comments(&checkout))
-            .await
-            .map_err(|error| error.to_string())?
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = checkout;
-        Err("Push comments from the Windows Branchline desktop.".into())
-    }
-}
-
-#[tauri::command]
 async fn workspace(
     app: AppHandle,
     request: service::Request,
@@ -103,19 +88,12 @@ async fn workspace(
             .execute(request, snapshot)?;
         if let Some(root) = result["repo"]["root"].as_str() {
             let display_path = mcp::normalize_checkout_name(root);
-            #[cfg(windows)]
-            let can_push = git::path_arg(root)
-                .is_ok_and(|path| git::is_wsl_checkout(std::path::Path::new(&path)));
-            if opening {
+            if opening && result["live_wsl_review"] != true {
                 if let Err(error) = mcp::desktop::ensure_running(root) {
                     result["mcp_warning"] = serde_json::json!(error);
                 }
             }
             result["repo_display_path"] = serde_json::json!(display_path);
-            #[cfg(windows)]
-            {
-                result["can_push_comments"] = serde_json::json!(can_push);
-            }
         }
         Ok(result)
     })
@@ -165,7 +143,6 @@ pub fn run() {
             choose_repository,
             save_markdown,
             mcp_status,
-            mcp_push_comments,
             search::search_review,
             workspace
         ])

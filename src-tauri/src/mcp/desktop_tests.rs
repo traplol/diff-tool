@@ -2,7 +2,7 @@ use super::*;
 use std::io::{BufRead, BufReader};
 use std::net::Shutdown;
 
-fn reply(
+pub(in crate::mcp) fn reply(
     status: &str,
     headers: &str,
     body: &str,
@@ -183,14 +183,33 @@ fn sending_comments_uses_the_wsl_import_route() {
     let comment = serde_json::json!({"id":7,"body":"Existing review","resolved":false});
     let path = r"\\wsl.localhost\Ubuntu\home\dev\repo";
     let source = "92f6fe6eab774917bcc335558f93ff13";
-    let result = send_comments(addr, path, source, std::slice::from_ref(&comment)).unwrap();
-    assert_eq!((result.added, result.existing), (1, 0));
+    send_comments(addr, path, source, std::slice::from_ref(&comment)).unwrap();
     let request = server.join().unwrap();
     assert!(request.starts_with("POST /desktop/comment-push HTTP/1.1\r\n"));
     let body = request.split_once("\r\n\r\n").unwrap().1;
     assert_eq!(
         serde_json::from_str::<Value>(body).unwrap(),
         serde_json::json!({"path":path,"source":source,"comments":[comment]})
+    );
+}
+
+#[test]
+fn an_oversized_comment_does_not_block_the_rest_of_a_push() {
+    let (addr, server) = reply("200 OK", "", r#"{"added":1}"#, Duration::ZERO);
+    let small = serde_json::json!({"id":2,"body":"Ready to push","resolved":false});
+    let oversized = serde_json::json!({"id":1,"body":"x".repeat(crate::mcp::COMMENT_PUSH_LIMIT)});
+    let result = send_comments(
+        addr,
+        r"\\wsl.localhost\Ubuntu\repo",
+        "92f6fe6eab774917bcc335558f93ff13",
+        &[oversized, small.clone()],
+    );
+    assert_eq!(result, Err("Comment 1 is too large to push.".into()));
+    let request = server.join().unwrap();
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["comments"],
+        serde_json::json!([small])
     );
 }
 

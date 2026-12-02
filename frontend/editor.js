@@ -416,6 +416,7 @@ class CommentBlock extends WidgetType {
         appendReplies(card, note);
         const actions = element("div", "bl-card-actions");
         actions.append(
+          button("Reply", () => this.controller.action("reply", note)),
           button("Edit", () => this.controller.action("edit", note)),
         );
         const resolution = note.resolved

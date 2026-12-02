@@ -145,6 +145,24 @@ pub(crate) fn status(checkout: Option<&str>) -> Result<Status, String> {
     })
 }
 
+pub(super) fn configured_address() -> Result<SocketAddr, String> {
+    let settings = config::read(&config::path()?)?.unwrap_or_default();
+    Ok(SocketAddr::from((
+        Ipv4Addr::LOCALHOST,
+        configured_port(&settings)?,
+    )))
+}
+
+pub(super) fn uses_wsl_review(root: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    return git::is_wsl_checkout(root);
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        false
+    }
+}
+
 fn exchange(
     mut stream: TcpStream,
     addr: SocketAddr,
@@ -161,7 +179,12 @@ fn exchange(
         request.len()
     )?;
     let mut response = Vec::new();
-    stream.take(256 * 1024).read_to_end(&mut response)?;
+    let limit = if path == super::live_review::PATH {
+        super::COMMENT_PUSH_LIMIT as u64 + 4096
+    } else {
+        256 * 1024
+    };
+    stream.take(limit).read_to_end(&mut response)?;
     Ok(response)
 }
 
@@ -174,7 +197,7 @@ fn desktop_headers(token: Option<&HeaderValue>) -> Result<String, String> {
     Ok(headers)
 }
 
-fn post_desktop(
+pub(super) fn post_desktop(
     addr: SocketAddr,
     path: &str,
     request: &str,
@@ -246,47 +269,19 @@ fn register(addr: SocketAddr, root: &str) -> Result<(), String> {
     ))
 }
 
-#[derive(Serialize)]
-pub(crate) struct CommentPushResult {
-    pub added: usize,
-    pub existing: usize,
-}
-
-#[cfg(windows)]
-pub(crate) fn push_comments(path: &str) -> Result<CommentPushResult, String> {
-    let root = PathBuf::from(git::path_arg(path)?);
-    if !git::is_wsl_checkout(&root) {
-        return Err("Open a WSL checkout in Branchline before pushing comments.".into());
-    }
-    let settings = config::read(&config::path()?)?.unwrap_or_default();
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, configured_port(&settings)?));
-    let repo = git::open_repo(&root)?;
-    let store = crate::review::Store::open()?;
-    let comments = store.notes(&repo)?;
-    if comments.is_empty() {
-        return Ok(CommentPushResult {
-            added: 0,
-            existing: 0,
-        });
-    }
-    let source = store.comment_source()?;
-    send_comments(addr, path, &source, &comments)
-}
-
-#[cfg(any(windows, test))]
-fn send_comments(
+pub(super) fn send_comments(
     addr: SocketAddr,
     path: &str,
     source: &str,
     comments: &[Value],
-) -> Result<CommentPushResult, String> {
+) -> Result<(), String> {
     let request = |comments: &[Value]| {
         serde_json::json!({
             "path": path, "source": source, "comments": comments
         })
         .to_string()
     };
-    let send = |part: &[Value]| -> Result<usize, String> {
+    let send = |part: &[Value]| -> Result<(), String> {
         let response = post_desktop(
             addr,
             super::COMMENT_PUSH_PATH,
@@ -297,31 +292,38 @@ fn send_comments(
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n <= part.len())
+            .map(|_| ())
             .ok_or("Branchline MCP did not report how many comments it saved.".into())
     };
     let base_size = request(&[]).len();
     let mut batch_size = base_size;
     let mut start = 0;
-    let mut added = 0;
+    let mut oversized = None;
     for (index, comment) in comments.iter().enumerate() {
         let size = comment.to_string().len() + 1;
         if base_size + size > super::COMMENT_PUSH_LIMIT {
-            return Err(format!("Comment {} is too large to push.", comment["id"]));
+            if start < index {
+                send(&comments[start..index])?;
+            }
+            oversized.get_or_insert(&comment["id"]);
+            start = index + 1;
+            batch_size = base_size;
+            continue;
         }
         if batch_size + size > super::COMMENT_PUSH_LIMIT {
-            added += send(&comments[start..index])?;
+            send(&comments[start..index])?;
             start = index;
             batch_size = base_size;
         }
         batch_size += size;
     }
     if start < comments.len() {
-        added += send(&comments[start..])?;
+        send(&comments[start..])?;
     }
-    Ok(CommentPushResult {
-        added,
-        existing: comments.len() - added,
-    })
+    if let Some(id) = oversized {
+        return Err(format!("Comment {id} is too large to push."));
+    }
+    Ok(())
 }
 
 pub fn ensure_running(root: &str) -> Result<(), String> {
@@ -334,7 +336,6 @@ pub fn ensure_running(root: &str) -> Result<(), String> {
     if probe(addr, true, None)? != StatusState::Stopped {
         return register(addr, root);
     }
-
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(executable);
     command
@@ -380,6 +381,6 @@ pub fn ensure_running(root: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     include!("desktop_tests.rs");
 }

@@ -42,14 +42,18 @@ fn directory() -> Result<PathBuf, String> {
     dir.ok_or_else(|| "Could not locate the review data directory.".into())
 }
 fn repo_key(repo: &Repository) -> Vec<u8> {
+    root_key(&repo.root)
+}
+
+fn root_key(root: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        repo.root.as_os_str().as_bytes().to_vec()
+        root.as_os_str().as_bytes().to_vec()
     }
     #[cfg(windows)]
     {
-        let path = repo.root.to_string_lossy().replace('/', "\\");
+        let path = root.to_string_lossy().replace('/', "\\");
         if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
             return format!(r"\\{unc}").into_bytes();
         }
@@ -72,8 +76,12 @@ pub(crate) fn remember_receipt(repo: &Repository, id: i64, receipt: Value) {
         .insert((repo.root.clone(), id), receipt);
 }
 pub(crate) fn restore_receipt(repo: &Repository, id: i64, note: &mut Value) {
+    restore_receipt_at(&repo.root, id, note);
+}
+
+fn restore_receipt_at(root: &Path, id: i64, note: &mut Value) {
     let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(receipt) = pending.get(&(repo.root.clone(), id)) {
+    if let Some(receipt) = pending.get(&(root.to_owned(), id)) {
         if receipt["suggestion"] == note["suggestion"] && note["applied_location"].is_null() {
             note["applied_location"] = receipt["applied_location"].clone();
             note["applied_anchor"] = receipt["applied_anchor"].clone();
@@ -98,13 +106,21 @@ impl Store {
         let ready: bool = db
             .query_row(
                 "SELECT (SELECT count(*) FROM sqlite_master WHERE type='table'
-                AND name IN ('stacks','preferences','viewed','notes')) = 4
+                AND name IN ('stacks','preferences','viewed','notes','comment_source')) = 5
                 AND EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name='resolved')",
                 [],
                 |row| row.get(0),
             )
             .map_err(err)?;
-        if ready {
+        if ready
+            && db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM comment_source WHERE id=1)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(err)?
+        {
             return Ok(Self { db });
         }
 
@@ -113,7 +129,9 @@ impl Store {
             .map_err(err)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS stacks(repo BLOB PRIMARY KEY,refs TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY,value INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS viewed(repo BLOB,base TEXT,head TEXT,path TEXT,PRIMARY KEY(repo,base,head,path));").map_err(err)?;
+            CREATE TABLE IF NOT EXISTS viewed(repo BLOB,base TEXT,head TEXT,path TEXT,PRIMARY KEY(repo,base,head,path));
+            CREATE TABLE IF NOT EXISTS comment_source(id INTEGER PRIMARY KEY,token TEXT NOT NULL);
+            INSERT OR IGNORE INTO comment_source VALUES (1, lower(hex(randomblob(16))));").map_err(err)?;
         let cols: (i64,i64) = tx.query_row("SELECT count(*),count(CASE WHEN name='resolved' THEN 1 END) FROM pragma_table_info('notes')",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
         let legacy = cols.0 != 0 && cols.1 == 0;
         if legacy {
@@ -177,6 +195,16 @@ impl Store {
         resolved: Option<bool>,
         limit: i64,
     ) -> Result<Vec<Value>, String> {
+        self.notes_at(&repo.root, after, resolved, limit)
+    }
+
+    pub(crate) fn notes_at(
+        &self,
+        root: &Path,
+        after: i64,
+        resolved: Option<bool>,
+        limit: i64,
+    ) -> Result<Vec<Value>, String> {
         let mut stmt = self
             .db
             .prepare(
@@ -186,7 +214,7 @@ impl Store {
             )
             .map_err(err)?;
         let mut rows = stmt
-            .query(params![repo_key(repo), after, resolved, limit])
+            .query(params![root_key(root), after, resolved, limit])
             .map_err(err)?;
         let mut notes = Vec::new();
         while let Some(r) = rows.next().map_err(err)? {
@@ -200,7 +228,7 @@ impl Store {
             let id = r.get::<_, i64>(0).map_err(err)?;
             obj.insert("id".into(), json!(id));
             obj.insert("resolved".into(), json!(r.get::<_, bool>(2).map_err(err)?));
-            restore_receipt(repo, id, &mut n);
+            restore_receipt_at(root, id, &mut n);
             notes.push(n);
         }
         Ok(notes)
@@ -328,12 +356,7 @@ impl Store {
         Ok(self.db.last_insert_rowid())
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn comment_source(&self) -> Result<String, String> {
-        self.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS comment_source (id INTEGER PRIMARY KEY, token TEXT NOT NULL);
-             INSERT OR IGNORE INTO comment_source VALUES (1, lower(hex(randomblob(16))));",
-        ).map_err(err)?;
         self.db
             .query_row("SELECT token FROM comment_source WHERE id=1", [], |row| {
                 row.get(0)

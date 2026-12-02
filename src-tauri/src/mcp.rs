@@ -1,5 +1,6 @@
 //! Repository-scoped MCP Streamable HTTP server.
 pub(crate) mod desktop;
+pub(crate) mod live_review;
 mod tools;
 
 use crate::{config, git};
@@ -178,6 +179,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
                     .route("/mcp", any(endpoint))
                     .route(REGISTER_PATH, any(endpoint))
                     .route(COMMENT_PUSH_PATH, any(endpoint))
+                    .route(live_review::PATH, any(endpoint))
                     .with_state(state),
             )
             .await
@@ -230,7 +232,8 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<Option<&'a st
 async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Request) -> Response {
     let registration = request.uri().path() == REGISTER_PATH;
     let comment_push = request.uri().path() == COMMENT_PUSH_PATH;
-    let desktop_operation = registration || comment_push;
+    let live_review_request = request.uri().path() == live_review::PATH;
+    let desktop_operation = registration || comment_push || live_review_request;
     let headers = request.headers();
     let from_desktop = single_header(headers, IDENTITY_HEADER) == Some(Some("1"));
     let local_desktop = from_desktop && !headers.contains_key(header::ORIGIN);
@@ -284,7 +287,7 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
     {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let limit = if comment_push {
+    let limit = if comment_push || live_review_request {
         COMMENT_PUSH_LIMIT
     } else {
         128 * 1024
@@ -350,6 +353,12 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
         }
         if comment_push {
             return Some(match receive_comment_push(&server, message) {
+                Ok(result) => result,
+                Err(message) => json!({"error": message}),
+            });
+        }
+        if live_review_request {
+            return Some(match live_review::handle(&server, message) {
                 Ok(result) => result,
                 Err(message) => json!({"error": message}),
             });
