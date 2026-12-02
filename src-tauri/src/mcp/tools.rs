@@ -1,11 +1,13 @@
+use super::{checkout_name, normalize_checkout_name};
 use crate::{
     config,
-    git::{self, Comparison, Repository, WORKTREE},
+    git::{self, Change, Comparison, Line, Repository, WORKTREE},
     review::{self, Store},
     service, tracking,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -54,10 +56,28 @@ fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "get_patch",
-            description: "Read the diff for a changed path. Provide its group when a file appears in more than one group.",
+            description: "Read the diff and its patchId for a changed path. Provide its group when a file appears in more than one group.",
             properties: json!({"pair": pair, "path": {"type": "string"}, "group": {"type": "string"}}),
             required: &["pair", "path"],
             writes: false,
+        },
+        Tool {
+            name: "create_comment",
+            description: "Save an inline review comment or propose a replacement for the desktop reviewer to apply or dismiss.",
+            properties: json!({
+                "pair": pair,
+                "path": {"type": "string"},
+                "group": {"type": "string", "description": "File group from get_patch. Required when the path occurs in multiple groups."},
+                "patchId": {"type": "string", "description": "The patchId returned by get_patch for the reviewed file."},
+                "side": {"type": "string", "enum": ["old", "new"]},
+                "startLine": {"type": "integer", "minimum": 1},
+                "endLine": {"type": "integer", "minimum": 1, "description": "Inclusive. Defaults to startLine."},
+                "author": {"type": "string", "minLength": 1, "maxLength": 120},
+                "body": {"type": "string", "minLength": 1, "maxLength": 32768},
+                "suggestion": {"type": "string", "maxLength": 32768, "description": "Replacement text for new-side lines on a local branch. An empty string proposes deleting the lines."}
+            }),
+            required: &["pair", "path", "patchId", "side", "startLine", "author", "body"],
+            writes: true,
         },
         Tool {
             name: "list_commits",
@@ -135,7 +155,8 @@ pub(super) fn list(require_repo_id: bool) -> Vec<Value> {
                 },
                 "annotations": {
                     "readOnlyHint": !tool.writes, "destructiveHint": false,
-                    "idempotentHint": tool.name != "reply_to_comment", "openWorldHint": false
+                    "idempotentHint": !matches!(tool.name, "create_comment" | "reply_to_comment"),
+                    "openWorldHint": false
                 }
             })
         })
@@ -167,6 +188,7 @@ enum Call {
         path: String,
         group: Option<String>,
     },
+    CreateComment(CreateComment),
     ListCommits {
         pair: [String; 2],
     },
@@ -191,6 +213,21 @@ enum Call {
     ExportReview {
         open_only: Option<bool>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateComment {
+    pair: [String; 2],
+    path: String,
+    group: Option<String>,
+    patch_id: String,
+    side: String,
+    start_line: usize,
+    end_line: Option<usize>,
+    author: String,
+    body: String,
+    suggestion: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +257,100 @@ fn comparison(repo: &Repository, pair: [String; 2]) -> Result<Comparison, String
     git::compare(repo, &pair[0], &pair[1])
 }
 
+fn changed_file<'a>(
+    comparison: &'a Comparison,
+    path: &str,
+    group: Option<&str>,
+) -> Result<&'a Change, String> {
+    let normalized;
+    let path = if path.contains('\\') && !comparison.files.iter().any(|file| file.path == path) {
+        normalized = path.replace('\\', "/");
+        &normalized
+    } else {
+        path
+    };
+    let mut files = comparison
+        .files
+        .iter()
+        .filter(|file| file.path == path && group.is_none_or(|group| file.group == group));
+    let file = files.next().ok_or("Changed file not found.")?;
+    if files.next().is_some() {
+        return Err("Specify a group to identify this changed file.".into());
+    }
+    Ok(file)
+}
+
+fn patch_id(repo: &Repository, c: &Comparison, f: &Change, lines: &[Line]) -> String {
+    let snapshot = json!([
+        checkout_name(&repo.root),
+        c.left,
+        c.right,
+        c.left_tip,
+        c.base,
+        c.head,
+        f,
+        lines
+    ]);
+    format!("{:x}", Sha256::digest(snapshot.to_string()))
+}
+
+fn create_comment(
+    repo: &Repository,
+    store: &mut Store,
+    request: CreateComment,
+) -> Result<Value, String> {
+    let author = request.author.trim();
+    let body = request.body.trim();
+    if author.is_empty() || author.len() > 120 || body.is_empty() || body.len() > 32_768 {
+        return Err(
+            "Supply a comment of up to 32768 bytes and an author of up to 120 bytes.".into(),
+        );
+    }
+    if !matches!(request.side.as_str(), "old" | "new") {
+        return Err("Choose the old or new side of the patch.".into());
+    }
+    let c = comparison(repo, request.pair)?;
+    let f = changed_file(&c, &request.path, request.group.as_deref())?;
+    let patch = git::patch(repo, &c, f)?;
+    if patch_id(repo, &c, f, &patch) != request.patch_id {
+        return Err("The reviewed patch changed. Call get_patch and review it again.".into());
+    }
+    let first = request.start_line;
+    let last = request.end_line.unwrap_or(first);
+    if first == 0 || last < first {
+        return Err("Choose a consecutive line range in one patch hunk.".into());
+    }
+    let selected: Vec<_> = patch
+        .iter()
+        .filter(|line| review::num(line, &request.side).is_some_and(|n| first <= n && n <= last))
+        .cloned()
+        .collect();
+    if selected.len() != last - first + 1
+        || selected.first().map(|line| line.hunk) != selected.last().map(|line| line.hunk)
+    {
+        return Err("Choose a consecutive line range in one patch hunk.".into());
+    }
+    let mut note = review::make_note(&c, f, &selected, &request.side, body, &patch);
+    note["author"] = json!(author);
+    if let Some(code) = request.suggestion {
+        if code.len() > 32_768 {
+            return Err("Supply a replacement of up to 32768 bytes.".into());
+        }
+        let branch = if c.right == WORKTREE {
+            &c.left
+        } else {
+            &c.right
+        };
+        if !branch.starts_with("refs/heads/") {
+            return Err("Choose a local branch for the suggestion.".into());
+        }
+        review::set_suggestion(&mut note, f, &selected, code)?;
+        note["target_branch"] = json!(branch);
+    }
+    let id = store.save(repo, &note, None)?;
+    Ok(json!({"comment": comment(repo, store, id)?}))
+}
+
 fn comment(repo: &Repository, store: &Store, id: i64) -> Result<Value, String> {
     store
         .note(repo, id)?
@@ -238,7 +369,7 @@ pub(super) fn call(
         }
         let entries: Vec<_> = repositories
             .iter()
-            .map(|(id, path)| json!({"repoId": id, "path": git::path_name(path)}))
+            .map(|(id, path)| json!({"repoId": id, "path": checkout_name(path)}))
             .collect();
         return Ok(json!({"repositories": entries}));
     }
@@ -248,6 +379,17 @@ pub(super) fn call(
             let id = value.as_str().ok_or("repoId must be a string.")?;
             repositories
                 .get_key_value(id)
+                .or_else(|| {
+                    let normalized = normalize_checkout_name(id);
+                    let (key, root) = repositories.get_key_value(&normalized)?;
+                    let path = checkout_name(root);
+                    let suffix = key.strip_prefix(&path)?;
+                    (suffix.is_empty()
+                        || suffix
+                            .strip_prefix('#')
+                            .is_some_and(|n| n.parse::<usize>().is_ok()))
+                    .then_some((key, root))
+                })
                 .ok_or("Unknown repoId. Call list_repositories.")?
         }
         None if repositories.len() == 1 => repositories.first_key_value().unwrap(),
@@ -276,16 +418,11 @@ fn call_repository(root: &Path, name: &str, mut args: Value) -> Result<Value, St
         Call::ListChanges { pair } => return Ok(json!({"comparison": comparison(&repo, pair)?})),
         Call::GetPatch { pair, path, group } => {
             let c = comparison(&repo, pair)?;
-            let mut files = c
-                .files
-                .iter()
-                .filter(|f| f.path == path && group.as_ref().is_none_or(|group| f.group == *group));
-            let file = files.next().ok_or("Changed file not found.")?;
-            if files.next().is_some() {
-                return Err("Specify a group to identify this changed file.".into());
-            }
+            let file = changed_file(&c, &path, group.as_deref())?;
+            let lines = git::patch(&repo, &c, file)?;
             return Ok(json!({
-                "file": file, "base": c.base, "head": c.head, "lines": git::patch(&repo, &c, file)?
+                "file": file, "base": c.base, "head": c.head, "lines": lines,
+                "patchId": patch_id(&repo, &c, file, &lines)
             }));
         }
         Call::ListCommits { pair } => {
@@ -296,11 +433,16 @@ fn call_repository(root: &Path, name: &str, mut args: Value) -> Result<Value, St
 
     let mut store = Store::open()?;
     match call {
-        Call::GetRepository {} => Ok(json!({
-            "repository": repo,
-            "stack": stack(&repo, &store)?,
-            "workingTreePair": [repo.checkout, WORKTREE]
-        })),
+        Call::GetRepository {} => {
+            let mut repository = json!(repo);
+            repository["root"] = json!(checkout_name(&repo.root));
+            Ok(json!({
+                "repository": repository,
+                "stack": stack(&repo, &store)?,
+                "workingTreePair": [repo.checkout, WORKTREE]
+            }))
+        }
+        Call::CreateComment(request) => create_comment(&repo, &mut store, request),
         Call::ListComments {
             status,
             after_id,
@@ -380,3 +522,7 @@ fn call_repository(root: &Path, name: &str, mut args: Value) -> Result<Value, St
         _ => unreachable!(),
     }
 }
+
+#[cfg(test)]
+#[path = "tools_tests.rs"]
+mod tests;

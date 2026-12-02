@@ -126,6 +126,9 @@ pub fn markdown(
             index += 1;
             let path = label(s(note, "path"));
             writeln!(out, "### {index}. {path}\n\n- Review status: {status}").unwrap();
+            if let Some(author) = note["author"].as_str() {
+                writeln!(out, "- Author: {}", label(author)).unwrap();
+            }
             if note["right"] == WORKTREE {
                 writeln!(
                     out,
@@ -176,6 +179,8 @@ pub fn markdown(
                     "- Suggestion status: {}\n",
                     if applied {
                         "applied to working file"
+                    } else if resolved && note["target_branch"].is_string() {
+                        "dismissed"
                     } else {
                         "proposed"
                     }

@@ -496,6 +496,30 @@ pub fn suggestion_source(n: &Value) -> String {
         .join("\n")
 }
 
+pub(crate) fn set_suggestion(
+    note: &mut Value,
+    file: &Change,
+    selected: &[Line],
+    code: String,
+) -> Result<(), String> {
+    let mut previous = None;
+    for row in selected {
+        let n = row.new.ok_or("Select consecutive new-side lines.")?;
+        if previous.is_some_and(|(p, h)| n != p + 1 || row.hunk != h) {
+            return Err("Select consecutive lines in one hunk.".into());
+        }
+        previous = Some((n, row.hunk));
+    }
+    if span(note, "new").is_none() || !matches!(file.mode.as_str(), "100644" | "100755") {
+        return Err("Select new-side lines in a regular file.".into());
+    }
+    if !code.is_empty() && code == suggestion_source(note) {
+        return Err("Edit the replacement first.".into());
+    }
+    note["suggestion"] = json!(code);
+    Ok(())
+}
+
 #[path = "report.rs"]
 mod report;
 pub use report::markdown;

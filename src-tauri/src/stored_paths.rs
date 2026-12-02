@@ -101,7 +101,12 @@ pub fn translate(raw: &str, stack: bool, loading: bool) -> Result<String, String
         if raw[i..].trim_start().starts_with(':') {
             path_field = matches!(
                 literal,
-                "\"path\"" | "\"old_path\"" | "\"left\"" | "\"right\"" | "\"branch\""
+                "\"path\""
+                    | "\"old_path\""
+                    | "\"left\""
+                    | "\"right\""
+                    | "\"branch\""
+                    | "\"target_branch\""
             );
         } else if stack || path_field {
             let name = if loading {

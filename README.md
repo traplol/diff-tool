@@ -73,12 +73,21 @@ One endpoint can serve multiple checkouts and agents. Pass checkout paths as sep
 
 Command-line checkout paths override the configured list and use their absolute paths as IDs. With neither, the server serves the current checkout. Agents can call `list_repositories` to see each ID and its checkout path. With multiple checkouts, every repository tool requires the exact `repoId`, including calls to read, reply to, or resolve a comment. Worktrees have their own checkout entries and review state. Desktop window focus has no effect on which checkout an agent targets. Restart the MCP server to reload the startup list after editing `mcp_repositories`.
 
+On Windows, MCP checkout paths and path-based repository IDs use backslashes, including for WSL UNC paths. Both separators work when looking up a path-based ID. Configured IDs keep their exact spelling. Changed-file paths use Git's forward slashes. `get_patch` and `create_comment` also accept mixed separators when there is no exact Git path match.
+
 Pass `--port`, set `BRANCHLINE_MCP_PORT`, or add `"mcp_port": 8765` to Branchline's `config.json`, in that order of precedence. The default is `8765`. The config file is under `$XDG_CONFIG_HOME/branchline` or `~/.config/branchline` on Linux, and `%APPDATA%\Branchline` on Windows. The server runs offline and listens only on IPv4 loopback. By default, local clients can connect without credentials. To require a token, set `BRANCHLINE_MCP_TOKEN` before starting Branchline and configure the client to send `Authorization: Bearer <token>`.
 
 1. The agent calls `list_repositories` to choose the checkout, then calls `list_comments` with `{"status":"open","repoId":"api"}`, using the ID returned for that checkout. When only one checkout is configured, `repoId` is optional. If `nextAfterId` is present and non-null, pass it back as `afterId` to read the next page.
 2. The agent uses `get_comment` with the comment ID to read the thread, saved excerpt, and any current match. It can use `get_repository`, `list_changes`, and `get_patch` to inspect the checkout before making edits with its coding tools.
 3. The agent calls `reply_to_comment` with `id`, `author`, and `body` to record what changed and how it was verified. Add `"resolved":true` to resolve in the same operation. Omit it to keep the thread's current status. Use `set_comment_resolved` to resolve or reopen separately.
 4. Branchline updates replies and status changes automatically. Resolved threads are under **Comments → Resolved** or **All**. Replies also appear in Markdown exports.
+
+### Have an agent review a branch
+
+1. Use `get_repository` to find the stack refs, then use `list_changes` with the pair you want reviewed. For a suggestion on a particular branch, put that local branch on the right. In a stack, use the adjacent pair for that layer.
+2. Call `get_patch` for a changed file. Pass its `patchId` to `create_comment` with the same `pair`, `path`, and `group`, plus `author`, `body`, `side` (`old` or `new`), and the one-based `startLine`. Add `endLine` for a consecutive range in the same hunk. If the patch changes, read it again before commenting.
+3. Add `suggestion` with replacement text to propose an edit to new-side lines. Use an empty string to propose deletion. Branchline shows the proposed edit inline with the agent's name.
+4. In the desktop app, check out the target branch and choose **Apply to working file** to accept the suggestion. Branchline verifies the branch and reviewed lines before editing. Choose **Dismiss suggestion** to close it without an edit. You can reopen it from **Comments → Resolved**. Staging and committing remain separate Git operations.
 
 ## Review a stack
 

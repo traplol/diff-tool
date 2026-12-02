@@ -16,7 +16,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     net::{Ipv4Addr, SocketAddrV4},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::sync::Semaphore;
@@ -32,6 +32,18 @@ struct Server {
     port: u16,
     token: Option<HeaderValue>,
     workers: Arc<Semaphore>,
+}
+
+fn normalize_checkout_name(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path.to_owned()
+    }
+}
+
+fn checkout_name(path: &Path) -> String {
+    normalize_checkout_name(&git::path_name(path))
 }
 
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
@@ -95,7 +107,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
             let root = git::open_repo(&path)
                 .map_err(|e| format!("{}: {e}", path.display()))?
                 .root;
-            repositories.insert(git::path_name(&root), root);
+            repositories.insert(checkout_name(&root), root);
         }
     }
     tokio::runtime::Builder::new_multi_thread()
@@ -281,7 +293,7 @@ fn register_repository(server: &Server, message: &Value) -> Result<String, Strin
     if let Some((id, _)) = repositories.iter().find(|(_, path)| **path == root) {
         return Ok(id.clone());
     }
-    let path_id = git::path_name(&root);
+    let path_id = checkout_name(&root);
     let mut id = path_id.clone();
     let mut suffix = 2;
     while repositories.contains_key(&id) {
@@ -332,7 +344,7 @@ fn dispatch(repositories: &BTreeMap<String, PathBuf>, message: Value) -> Option<
                 "protocolVersion": if VERSIONS.contains(&version) { version } else { VERSIONS[0] },
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "branchline", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Use list_repositories to identify the checkout by repoId and path. Pass repoId to repository tools when more than one checkout is served. Use list_comments for feedback and reply_to_comment to record a response and optionally resolve the thread."
+                "instructions": "Use list_repositories to identify the checkout by repoId and path. Pass repoId to repository tools when more than one checkout is served. Use list_comments for feedback and reply_to_comment to respond. To review changes, use list_changes and get_patch, then pass the patchId to create_comment to leave inline feedback or propose an edit for the desktop reviewer."
             })
         }
         "ping" => json!({}),

@@ -468,6 +468,7 @@ function canApply(note) {
     typeof note.suggestion === "string" &&
     !note.resolved &&
     !note.applied_location &&
+    (!note.target_branch || note.target_branch === state.repo.checkout) &&
     !!note.new?.length &&
     ["100644", "100755"].includes(f?.mode) &&
     (state.pair[1] === WORKTREE ||

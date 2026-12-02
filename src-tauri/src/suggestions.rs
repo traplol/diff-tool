@@ -442,6 +442,12 @@ pub fn apply(
         let code = current["suggestion"]
             .as_str()
             .ok_or("The comment has no suggestion.")?;
+        if current["target_branch"]
+            .as_str()
+            .is_some_and(|target| target != repo.checkout)
+        {
+            return Err("Check out the suggestion's target branch before applying.".into());
+        }
         if resolved
             || current["applied_location"].is_object()
             || current["suggestion"] != note["suggestion"]

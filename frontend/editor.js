@@ -398,6 +398,7 @@ class CommentBlock extends WidgetType {
       toggle.className = "bl-disclosure";
       toggle.setAttribute("aria-expanded", String(!this.collapsed[i]));
       head.append(toggle, element("span", "bl-location", spans(note)));
+      if (note.author) head.append(element("span", "bl-location", note.author));
       card.append(head);
       if (!this.collapsed[i]) {
         if (note.body) card.append(element("p", "bl-body", note.body));
@@ -417,8 +418,13 @@ class CommentBlock extends WidgetType {
         actions.append(
           button("Edit", () => this.controller.action("edit", note)),
         );
+        const resolution = note.resolved
+          ? "Reopen"
+          : note.target_branch && !note.applied_location
+            ? "Dismiss suggestion"
+            : "Resolve";
         actions.append(
-          button(note.resolved ? "Reopen" : "Resolve", () =>
+          button(resolution, () =>
             this.controller.action(note.resolved ? "reopen" : "resolve", note),
           ),
         );

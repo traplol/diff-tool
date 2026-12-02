@@ -570,24 +570,7 @@ impl Workspace {
                     .collect::<Result<_, _>>()?;
                 let mut note = review::make_note(c, f, &selected, &side, body.trim(), &patch);
                 if let Some(code) = suggestion {
-                    let mut previous = None;
-                    for row in &selected {
-                        let n = row.new.ok_or("Select consecutive new-side lines.")?;
-                        if previous.is_some_and(|(p, h)| n != p + 1 || row.hunk != h) {
-                            return Err("Select consecutive lines in one hunk.".into());
-                        }
-                        previous = Some((n, row.hunk));
-                    }
-                    if side == "old"
-                        || selected.is_empty()
-                        || !["100644", "100755"].contains(&f.mode.as_str())
-                    {
-                        return Err("Select new-side lines in a regular file.".into());
-                    }
-                    if !code.is_empty() && code == review::suggestion_source(&note) {
-                        return Err("Edit the replacement first.".into());
-                    }
-                    note["suggestion"] = json!(code);
+                    review::set_suggestion(&mut note, f, &selected, code)?;
                 } else if body.trim().is_empty() {
                     return Err("Enter a comment.".into());
                 }
