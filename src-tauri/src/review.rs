@@ -327,6 +327,80 @@ impl Store {
             .map_err(err)?;
         Ok(self.db.last_insert_rowid())
     }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn comment_source(&self) -> Result<String, String> {
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS comment_source (id INTEGER PRIMARY KEY, token TEXT NOT NULL);
+             INSERT OR IGNORE INTO comment_source VALUES (1, lower(hex(randomblob(16))));",
+        ).map_err(err)?;
+        self.db
+            .query_row("SELECT token FROM comment_source WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .map_err(err)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn import_comments(
+        &mut self,
+        repo: &Repository,
+        source: &str,
+        comments: Vec<Value>,
+    ) -> Result<usize, String> {
+        if source.len() != 32 || !source.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid comment source.".into());
+        }
+        let key = repo_key(repo);
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS imported_comments (
+                repo BLOB NOT NULL, source TEXT NOT NULL, source_id INTEGER NOT NULL,
+                PRIMARY KEY (repo, source, source_id)
+             );",
+        )
+        .map_err(err)?;
+        let mut added = 0;
+        for comment in comments {
+            let Value::Object(mut data) = comment else {
+                return Err("Invalid review record.".into());
+            };
+            let id = data
+                .remove("id")
+                .and_then(|id| id.as_i64())
+                .filter(|id| *id > 0)
+                .ok_or("Expected a saved comment ID.")?;
+            let resolved = data
+                .remove("resolved")
+                .and_then(|value| value.as_bool())
+                .ok_or("Expected the comment resolution status.")?;
+            if tx
+                .execute(
+                    "INSERT OR IGNORE INTO imported_comments VALUES (?,?,?)",
+                    params![key, source, id],
+                )
+                .map_err(err)?
+                == 1
+            {
+                tx.execute(
+                    "INSERT INTO notes(repo,data,resolved) VALUES(?,?,?)",
+                    params![
+                        key,
+                        translate(&Value::Object(data).to_string(), false, false)?,
+                        resolved
+                    ],
+                )
+                .map_err(err)?;
+                added += 1;
+            }
+        }
+        tx.commit().map_err(err)?;
+        Ok(added)
+    }
+
     pub fn set_resolved(&self, repo: &Repository, id: i64, resolved: bool) -> Result<bool, String> {
         Ok(self
             .db

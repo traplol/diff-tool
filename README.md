@@ -67,7 +67,9 @@ The endpoint is `http://127.0.0.1:8765/mcp`. On Windows, run `branchline.exe --m
 
 When you open a checkout in the desktop app, Branchline checks the configured port. It reuses an existing Branchline MCP server or starts one in the background. The server stays running when you close the desktop windows. Every checkout you open is added to the running server and appears in `list_repositories` immediately. This works with native Windows paths, WSL UNC paths in the Windows app, and Linux paths (including `/mnt/c/...`) in the WSL app. Automatically added checkouts stay available until the server stops. Set `"mcp_auto_start": false` in Branchline's `config.json` to start the server manually.
 
-The desktop footer shows the configured MCP port and whether the server is running. **MCP client active** means a client sent a request in the last minute. When the desktop app and server run in WSL, a Windows MCP client can connect to the WSL server through localhost. Its comments and suggestions go into the WSL review database and appear in the desktop app.
+The desktop footer shows the configured MCP port and whether the server is running. Hover over the indicator for the endpoint and, once the server recognizes the checkout, its exact `repoId`. **MCP client active** means a client sent a request in the last minute. When the desktop app and server run in WSL, a Windows MCP client can connect to the WSL server through localhost. Its comments and suggestions go into the WSL review database and appear in the desktop app.
+
+If you reviewed a WSL checkout in the native Windows desktop, connect it to the port of the Branchline MCP server running in that WSL distribution. Open **Comments** and choose **Push to WSL MCP**. This copies all saved threads for the checkout, including resolved threads, into the WSL review database. Another push adds new threads and preserves changes already made to the copies in WSL.
 
 One endpoint can serve multiple checkouts and agents. Pass checkout paths as separate arguments, or configure names in Branchline's `config.json` and start with `branchline --mcp`.
 

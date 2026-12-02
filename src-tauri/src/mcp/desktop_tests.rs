@@ -158,6 +158,42 @@ fn desktop_probe_reads_client_activity_and_sends_the_configured_token() {
     assert!(request.contains("Authorization: Bearer fixture-token\r\n"));
 }
 
+#[test]
+fn desktop_probe_reports_the_server_assigned_repository_id() {
+    let (addr, server) = reply(
+        "200 OK",
+        "",
+        r#"{"result":{"serverInfo":{"name":"branchline"},"repoId":"named checkout"}}"#,
+        Duration::ZERO,
+    );
+    let checkout = r"\\wsl.localhost\Ubuntu\home\dev\repo";
+    assert_eq!(
+        probe_checkout(addr, false, None, Some(checkout)),
+        Ok((StatusState::Running, Some("named checkout".into())))
+    );
+    let request = server.join().unwrap();
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    let message: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(message["params"]["branchlineCheckoutPath"], checkout);
+}
+
+#[test]
+fn sending_comments_uses_the_wsl_import_route() {
+    let (addr, server) = reply("200 OK", "", r#"{"added":1}"#, Duration::ZERO);
+    let comment = serde_json::json!({"id":7,"body":"Existing review","resolved":false});
+    let path = r"\\wsl.localhost\Ubuntu\home\dev\repo";
+    let source = "92f6fe6eab774917bcc335558f93ff13";
+    let result = send_comments(addr, path, source, std::slice::from_ref(&comment)).unwrap();
+    assert_eq!((result.added, result.existing), (1, 0));
+    let request = server.join().unwrap();
+    assert!(request.starts_with("POST /desktop/comment-push HTTP/1.1\r\n"));
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        serde_json::json!({"path":path,"source":source,"comments":[comment]})
+    );
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "Run explicitly on idle native Windows to verify the negative-connect improvement"]

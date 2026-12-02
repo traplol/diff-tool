@@ -63,6 +63,51 @@ fn changed_note(repo: &Repository, c: &Comparison, file: &Change) -> Value {
 }
 
 #[test]
+fn pushing_saved_threads_keeps_source_and_destination_reviews_independent() {
+    let fixture = Checkout::new();
+    fixture.write("settings", "top\nlimit = 2\nbottom\n");
+    let repo = fixture.repo();
+    let diff = fixture.diff(&repo);
+    let note = changed_note(&repo, &diff, &diff.files[0]);
+    let windows_dir = fixture.tmp.path().join("windows-reviews");
+    let mut windows = Store::at(&windows_dir).unwrap();
+    let mut wsl = fixture.store();
+    let source_id = windows.save(&repo, &note, None).unwrap();
+    windows
+        .reply(&repo, source_id, "Windows", "Already reviewed", Some(true))
+        .unwrap();
+    let source = windows.comment_source().unwrap();
+    assert_eq!(
+        Store::at(&windows_dir).unwrap().comment_source().unwrap(),
+        source
+    );
+    let same_number = wsl.save(&repo, &note, None).unwrap();
+    assert_eq!(source_id, same_number);
+    let push = windows.notes(&repo).unwrap();
+    assert_eq!(wsl.import_comments(&repo, &source, push.clone()), Ok(1));
+    let imported = wsl.notes(&repo).unwrap().pop().unwrap();
+    let imported_id = imported["id"].as_i64().unwrap();
+    assert_ne!(imported_id, source_id);
+    assert_eq!(imported["resolved"], true);
+    assert_eq!(imported["replies"][0]["body"], "Already reviewed");
+    assert_eq!(imported["new"], note["new"]);
+
+    wsl.reply(
+        &repo,
+        imported_id,
+        "WSL agent",
+        "Needs a follow-up",
+        Some(false),
+    )
+    .unwrap();
+    assert_eq!(wsl.import_comments(&repo, &source, push), Ok(0));
+    let imported = wsl.note(&repo, imported_id).unwrap().unwrap();
+    assert_eq!(imported["resolved"], false);
+    assert_eq!(imported["replies"][1]["body"], "Needs a follow-up");
+    assert_eq!(wsl.notes(&repo).unwrap().len(), 2);
+}
+
+#[test]
 fn unchanged_modified_anchors_share_one_scoped_read_and_reuse_primary() {
     for mode in 0..3 {
         let t = Checkout::new();

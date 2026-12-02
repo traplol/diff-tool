@@ -28,6 +28,8 @@ const IDENTITY_HEADER: &str = "x-branchline-mcp";
 const CLIENT_ACTIVITY_HEADER: &str = "x-branchline-mcp-client-active";
 
 const REGISTER_PATH: &str = "/desktop/repositories";
+const COMMENT_PUSH_PATH: &str = "/desktop/comment-push";
+const COMMENT_PUSH_LIMIT: usize = 2 * 1024 * 1024;
 const CLIENT_ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
 
 struct Server {
@@ -175,6 +177,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
                 Router::new()
                     .route("/mcp", any(endpoint))
                     .route(REGISTER_PATH, any(endpoint))
+                    .route(COMMENT_PUSH_PATH, any(endpoint))
                     .with_state(state),
             )
             .await
@@ -226,6 +229,8 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<Option<&'a st
 
 async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Request) -> Response {
     let registration = request.uri().path() == REGISTER_PATH;
+    let comment_push = request.uri().path() == COMMENT_PUSH_PATH;
+    let desktop_operation = registration || comment_push;
     let headers = request.headers();
     let from_desktop = single_header(headers, IDENTITY_HEADER) == Some(Some("1"));
     let local_desktop = from_desktop && !headers.contains_key(header::ORIGIN);
@@ -245,7 +250,7 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if registration && !local_desktop {
+    if desktop_operation && !local_desktop {
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(token) = &server.token {
@@ -279,7 +284,12 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
     {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let bytes: Bytes = match axum::body::to_bytes(request.into_body(), 128 * 1024).await {
+    let limit = if comment_push {
+        COMMENT_PUSH_LIMIT
+    } else {
+        128 * 1024
+    };
+    let bytes: Bytes = match axum::body::to_bytes(request.into_body(), limit).await {
         Ok(bytes) => bytes,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
@@ -292,10 +302,19 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
             )
         }
     };
-    if !registration && local_desktop && message["method"] == "initialize" {
+    if !desktop_operation && local_desktop && message["method"] == "initialize" {
         // Desktop probes do not need a worker slot or a repository snapshot.
+        let repo_id = message["params"]["branchlineCheckoutPath"]
+            .as_str()
+            .and_then(|path| registration_path(path).ok())
+            .and_then(|path| registered_id(&server.repositories.lock().unwrap(), &path));
         let mut response = match dispatch(&BTreeMap::new(), message) {
-            Some(result) => json_response(StatusCode::OK, result),
+            Some(mut reply) => {
+                if let Some(result) = reply["result"].as_object_mut() {
+                    result.insert("repoId".into(), json!(repo_id));
+                }
+                json_response(StatusCode::OK, reply)
+            }
             None => StatusCode::ACCEPTED.into_response(),
         };
         if server
@@ -310,7 +329,7 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
         }
         return response;
     }
-    if !registration
+    if !desktop_operation
         && !local_desktop
         && message["jsonrpc"] == "2.0"
         && message.get("id").is_some()
@@ -329,6 +348,12 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
                 Err(message) => json!({"error": message}),
             });
         }
+        if comment_push {
+            return Some(match receive_comment_push(&server, message) {
+                Ok(result) => result,
+                Err(message) => json!({"error": message}),
+            });
+        }
         let repositories = server.repositories.lock().unwrap().clone();
         dispatch(&repositories, message)
     })
@@ -340,10 +365,7 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
     }
 }
 
-fn register_repository(server: &Server, message: &Value) -> Result<String, String> {
-    let raw_path = message["path"]
-        .as_str()
-        .ok_or("Expected a checkout path.")?;
+fn registration_path(raw_path: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(git::path_arg(raw_path)?);
     #[cfg(target_os = "linux")]
     let path = if let Ok(distro) = std::env::var("WSL_DISTRO_NAME") {
@@ -354,19 +376,33 @@ fn register_repository(server: &Server, message: &Value) -> Result<String, Strin
     if !path.is_absolute() {
         return Err("Expected an absolute checkout path.".into());
     }
-    if let Some((id, _)) = server
-        .repositories
-        .lock()
-        .unwrap()
+    Ok(path)
+}
+
+fn registered_id(repositories: &BTreeMap<String, PathBuf>, root: &Path) -> Option<String> {
+    repositories
         .iter()
-        .find(|(_, root)| **root == path)
-    {
-        return Ok(id.clone());
+        .find(|(_, path)| *path == root)
+        .map(|(id, _)| id.clone())
+}
+
+fn register_repository(server: &Server, message: &Value) -> Result<String, String> {
+    let path = registration_path(
+        message["path"]
+            .as_str()
+            .ok_or("Expected a checkout path.")?,
+    )?;
+    if let Some(id) = registered_id(&server.repositories.lock().unwrap(), &path) {
+        return Ok(id);
     }
     let root = git::open_repo(&path)?.root;
+    Ok(register_root(server, root))
+}
+
+fn register_root(server: &Server, root: PathBuf) -> String {
     let mut repositories = server.repositories.lock().unwrap();
-    if let Some((id, _)) = repositories.iter().find(|(_, path)| **path == root) {
-        return Ok(id.clone());
+    if let Some(id) = registered_id(&repositories, &root) {
+        return id;
     }
     let path_id = checkout_name(&root);
     let mut id = path_id.clone();
@@ -376,7 +412,32 @@ fn register_repository(server: &Server, message: &Value) -> Result<String, Strin
         suffix += 1;
     }
     repositories.insert(id.clone(), root);
-    Ok(id)
+    id
+}
+
+#[cfg(target_os = "linux")]
+fn receive_comment_push(server: &Server, message: Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    struct Push {
+        path: String,
+        source: String,
+        comments: Vec<Value>,
+    }
+    let distro = std::env::var("WSL_DISTRO_NAME")
+        .map_err(|_| "Connect to Branchline MCP running in the checkout's WSL distribution.")?;
+    let push: Push = serde_json::from_value(message).map_err(|error| error.to_string())?;
+    let path = wsl_checkout_path(&push.path, &distro)?
+        .ok_or("Expected the Windows share path of a WSL checkout.")?;
+    let repo = git::open_repo(&path)?;
+    let added =
+        crate::review::Store::open()?.import_comments(&repo, &push.source, push.comments)?;
+    register_root(server, repo.root);
+    Ok(json!({"added": added}))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn receive_comment_push(_: &Server, _: Value) -> Result<Value, String> {
+    Err("Connect to Branchline MCP running in the checkout's WSL distribution.".into())
 }
 
 fn json_response(status: StatusCode, message: Value) -> Response {

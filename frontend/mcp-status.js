@@ -8,23 +8,28 @@ const labels = {
   unavailable: "MCP unavailable",
 };
 
-export function monitorMcpStatus(indicator) {
+export function monitorMcpStatus(indicator, currentCheckout) {
   const label = indicator.querySelector("span");
   let checking = false;
 
   async function refresh() {
     if (checking || document.hidden) return;
+    const checkout = currentCheckout();
     checking = true;
     let result;
     try {
-      result = await invoke("mcp_status");
+      result = await invoke("mcp_status", { checkout: checkout ?? null });
     } catch (error) {
       result = { state: "unavailable", detail: String(error) };
     } finally {
       checking = false;
     }
 
-    const { state, port, detail } = result;
+    if (checkout !== currentCheckout()) {
+      refresh();
+      return;
+    }
+    const { state, port, detail, repo_id } = result;
     const text = port ? `${labels[state]} · ${port}` : labels[state];
     const endpoint = port && `http://127.0.0.1:${port}/mcp`;
     const statusDetail =
@@ -34,7 +39,11 @@ export function monitorMcpStatus(indicator) {
           ? "The MCP server is running and requires its BRANCHLINE_MCP_TOKEN."
           : detail;
     indicator.dataset.state = state;
-    indicator.title = [endpoint, statusDetail].filter(Boolean).join("\n");
+    indicator.title = [
+      endpoint,
+      repo_id && `Repository ID ${repo_id}`,
+      statusDetail,
+    ].filter(Boolean).join("\n");
     if (label.textContent !== text) label.textContent = text;
   }
 

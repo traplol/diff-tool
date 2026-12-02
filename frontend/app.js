@@ -77,7 +77,7 @@ const status = (message = "", error = false) => {
   $("status").title = message;
   $("status").classList.toggle("error", error);
 };
-const refreshMcpStatus = monitorMcpStatus($("mcp-status"));
+const refreshMcpStatus = monitorMcpStatus($("mcp-status"), () => state?.repo.root);
 const handle =
   (fn) =>
   async (...args) => {
@@ -268,6 +268,7 @@ async function changeWorkspace(op, args, { deferFile = false } = {}) {
     $("scope").options[0].text = localScope(state)
       ? "Working tree"
       : "Current stack";
+    $("push-comments").hidden = !state.can_push_comments;
     $("export").disabled = false;
     $("refresh").disabled = false;
     for (const b of $("nav").querySelectorAll("button")) b.disabled = false;
@@ -301,6 +302,25 @@ function refresh() {
   if (state)
     return changeWorkspace("open", { path: state.repo.root, pair: state.pair });
 }
+on("push-comments", async () => {
+  const button = $("push-comments");
+  const checkout = state.repo.root;
+  button.disabled = true;
+  status("Pushing comments to WSL MCP…");
+  try {
+    const { added, existing } = await invoke("mcp_push_comments", { checkout });
+    if (state.repo.root === checkout) {
+      status(
+        added || existing
+          ? `Pushed ${added} · ${existing} previously pushed`
+          : "No saved comments to push",
+      );
+      refreshMcpStatus();
+    }
+  } finally {
+    button.disabled = false;
+  }
+});
 function selectPair(i) {
   const pair = pairs(state.stack, state.repo.checkout)[i]?.[1];
   if (pair) return changeWorkspace("compare", { pair });

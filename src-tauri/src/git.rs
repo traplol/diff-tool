@@ -32,6 +32,11 @@ pub(crate) fn configure_native() -> Option<tempfile::TempDir> {
     native::configure().ok()
 }
 
+#[cfg(windows)]
+pub(crate) fn is_wsl_checkout(path: &Path) -> bool {
+    windows::WslCheckout::from_path(path).is_some()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Repository {
     #[serde(serialize_with = "serialize_root")]
