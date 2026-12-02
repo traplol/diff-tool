@@ -80,6 +80,16 @@ pub enum Request {
         author: String,
         body: String,
     },
+    EditReply {
+        id: i64,
+        reply_id: i64,
+        expected_body: String,
+        body: String,
+    },
+    DeleteReply {
+        id: i64,
+        reply_id: i64,
+    },
     Resolve {
         id: i64,
         value: bool,
@@ -738,6 +748,30 @@ impl Workspace {
                     shared.change(ReviewOperation::Reply { id, author, body })?;
                 } else {
                     store.reply(&s.repo, id, &author, &body, None)?;
+                }
+            }
+            Request::EditReply {
+                id,
+                reply_id,
+                expected_body,
+                body,
+            } => {
+                if let Some(shared) = &s.wsl_review {
+                    shared.change(ReviewOperation::EditReply {
+                        id,
+                        reply_id,
+                        expected_body,
+                        body,
+                    })?;
+                } else {
+                    store.edit_reply(&s.repo, id, reply_id, &expected_body, &body)?;
+                }
+            }
+            Request::DeleteReply { id, reply_id } => {
+                if let Some(shared) = &s.wsl_review {
+                    shared.change(ReviewOperation::DeleteReply { id, reply_id })?;
+                } else {
+                    store.delete_reply(&s.repo, id, reply_id)?;
                 }
             }
             Request::Resolve { id, value } => {

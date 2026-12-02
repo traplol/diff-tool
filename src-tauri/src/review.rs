@@ -94,6 +94,41 @@ fn restore_receipt_at(root: &Path, id: i64, note: &mut Value) {
 pub struct Store {
     db: Connection,
 }
+fn next_reply_id(id: i64) -> Result<i64, String> {
+    id.checked_add(1)
+        .ok_or_else(|| "No reply IDs remain for this comment.".into())
+}
+
+fn replies_mut(note: &mut Value) -> Result<&mut Vec<Value>, String> {
+    note["replies"]
+        .as_array_mut()
+        .ok_or_else(|| "Invalid saved comment replies.".into())
+}
+
+fn assign_reply_ids(note: &mut Value) -> Result<i64, String> {
+    let mut last = note["last_reply_id"].as_i64().unwrap_or(0);
+    if note.get("replies").is_none() {
+        return Ok(last);
+    }
+    let replies = replies_mut(note)?;
+    last = last.max(
+        replies
+            .iter()
+            .filter_map(|reply| reply["id"].as_i64())
+            .max()
+            .unwrap_or(0),
+    );
+    for reply in replies
+        .iter_mut()
+        .filter(|reply| reply.is_object() && reply["id"].is_null())
+    {
+        last = next_reply_id(last)?;
+        reply["id"] = json!(last);
+    }
+    note["last_reply_id"] = json!(last);
+    Ok(last)
+}
+
 impl Store {
     pub fn open() -> Result<Self, String> {
         Self::at(&directory()?)
@@ -229,6 +264,7 @@ impl Store {
             obj.insert("id".into(), json!(id));
             obj.insert("resolved".into(), json!(r.get::<_, bool>(2).map_err(err)?));
             restore_receipt_at(root, id, &mut n);
+            assign_reply_ids(&mut n)?;
             notes.push(n);
         }
         Ok(notes)
@@ -303,15 +339,51 @@ impl Store {
             );
         }
         self.edit_note(repo, id, resolution, |note, _| {
-            let replies = note
-                .as_object_mut()
-                .ok_or("Invalid saved review record.")?
-                .entry("replies")
-                .or_insert_with(|| json!([]));
-            replies
-                .as_array_mut()
-                .ok_or("Invalid saved comment replies.")?
-                .push(json!({"author": author, "body": body}));
+            let reply_id = next_reply_id(assign_reply_ids(note)?)?;
+            if note.get("replies").is_none() {
+                note["replies"] = json!([]);
+            }
+            replies_mut(note)?.push(json!({"id": reply_id, "author": author, "body": body}));
+            note["last_reply_id"] = json!(reply_id);
+            Ok(())
+        })
+    }
+    pub fn edit_reply(
+        &mut self,
+        repo: &Repository,
+        id: i64,
+        reply_id: i64,
+        expected_body: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        let body = body.trim();
+        if body.is_empty() || body.len() > 32_768 {
+            return Err("Supply a reply of up to 32768 bytes.".into());
+        }
+        self.edit(repo, id, |note, _| {
+            assign_reply_ids(note)?;
+            let reply = replies_mut(note)?
+                .iter_mut()
+                .find(|reply| reply["id"] == reply_id)
+                .ok_or("This reply was deleted.")?;
+            if reply["body"] != expected_body && reply["body"] != body {
+                return Err("This reply changed. Reopen it before editing.".into());
+            }
+            reply["body"] = json!(body);
+            Ok(())
+        })
+    }
+    pub fn delete_reply(
+        &mut self,
+        repo: &Repository,
+        id: i64,
+        reply_id: i64,
+    ) -> Result<(), String> {
+        self.edit(repo, id, |note, _| {
+            assign_reply_ids(note)?;
+            if let Some(replies) = note.get_mut("replies").and_then(Value::as_array_mut) {
+                replies.retain(|reply| reply["id"] != reply_id);
+            }
             Ok(())
         })
     }

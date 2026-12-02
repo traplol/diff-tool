@@ -116,6 +116,42 @@ fn definitions() -> Vec<Tool> {
             writes: true,
         },
         Tool {
+            name: "edit_comment",
+            description: "Edit a saved comment. Read its current body and suggestion with get_comment before editing.",
+            properties: json!({
+                "id": id, "body": {"type": "string", "maxLength": 32768},
+                "expectedBody": {"type": "string"},
+                "suggestion": {"type": "string", "maxLength": 32768},
+                "expectedSuggestion": {"type": "string"}
+            }),
+            required: &["id", "body", "expectedBody"],
+            writes: true,
+        },
+        Tool {
+            name: "delete_comment",
+            description: "Delete a comment and its replies.",
+            properties: json!({"id": id}),
+            required: &["id"],
+            writes: true,
+        },
+        Tool {
+            name: "edit_reply",
+            description: "Edit a reply by its ID within the comment. Supply the current body returned by get_comment.",
+            properties: json!({
+                "id": id, "replyId": id, "expectedBody": {"type": "string"},
+                "body": {"type": "string", "minLength": 1, "maxLength": 32768}
+            }),
+            required: &["id", "replyId", "expectedBody", "body"],
+            writes: true,
+        },
+        Tool {
+            name: "delete_reply",
+            description: "Delete one reply by its ID within the comment.",
+            properties: json!({"id": id, "replyId": id}),
+            required: &["id", "replyId"],
+            writes: true,
+        },
+        Tool {
             name: "set_comment_resolved",
             description: "Resolve a review thread, or reopen it with resolved=false.",
             properties: json!({"id": id, "resolved": {"type": "boolean"}}),
@@ -154,7 +190,8 @@ pub(super) fn list(require_repo_id: bool) -> Vec<Value> {
                     "additionalProperties": false
                 },
                 "annotations": {
-                    "readOnlyHint": !tool.writes, "destructiveHint": false,
+                    "readOnlyHint": !tool.writes,
+                    "destructiveHint": matches!(tool.name, "delete_comment" | "delete_reply"),
                     "idempotentHint": !matches!(tool.name, "create_comment" | "reply_to_comment"),
                     "openWorldHint": false
                 }
@@ -205,6 +242,26 @@ enum Call {
         author: String,
         body: String,
         resolved: Option<bool>,
+    },
+    EditComment {
+        id: i64,
+        body: String,
+        expected_body: String,
+        suggestion: Option<String>,
+        expected_suggestion: Option<String>,
+    },
+    DeleteComment {
+        id: i64,
+    },
+    EditReply {
+        id: i64,
+        reply_id: i64,
+        body: String,
+        expected_body: String,
+    },
+    DeleteReply {
+        id: i64,
+        reply_id: i64,
     },
     SetCommentResolved {
         id: i64,
@@ -504,6 +561,59 @@ fn call_repository(root: &Path, name: &str, mut args: Value) -> Result<Value, St
             resolved,
         } => {
             store.reply(&repo, id, &author, &body, resolved)?;
+            Ok(json!({"comment": comment(&repo, &store, id)?}))
+        }
+        Call::EditComment {
+            id,
+            body,
+            expected_body,
+            suggestion,
+            expected_suggestion,
+        } => {
+            let mut original = comment(&repo, &store, id)?;
+            let body = body.trim();
+            if body.len() > 32_768 || (body.is_empty() && !original["suggestion"].is_string()) {
+                return Err("Supply a comment of up to 32768 bytes.".into());
+            }
+            let mut edited = original.clone();
+            original["body"] = json!(expected_body);
+            edited["body"] = json!(body);
+            if let Some(code) = suggestion {
+                let previous = original["suggestion"]
+                    .as_str()
+                    .ok_or("This comment has no suggestion.")?;
+                let expected = expected_suggestion
+                    .ok_or("Supply expectedSuggestion when editing a suggestion.")?;
+                if code.len() > 32_768 {
+                    return Err("Supply a replacement of up to 32768 bytes.".into());
+                }
+                if code != previous
+                    && code == review::suggestion_source(&original)
+                    && original.get("applied_location").is_none()
+                {
+                    return Err("Edit the replacement first.".into());
+                }
+                original["suggestion"] = json!(expected);
+                edited["suggestion"] = json!(code);
+            }
+            store.save(&repo, &edited, Some(&original))?;
+            Ok(json!({"comment": comment(&repo, &store, id)?}))
+        }
+        Call::DeleteComment { id } => {
+            store.delete(&repo, id)?;
+            Ok(json!({"id": id}))
+        }
+        Call::EditReply {
+            id,
+            reply_id,
+            body,
+            expected_body,
+        } => {
+            store.edit_reply(&repo, id, reply_id, &expected_body, &body)?;
+            Ok(json!({"comment": comment(&repo, &store, id)?}))
+        }
+        Call::DeleteReply { id, reply_id } => {
+            store.delete_reply(&repo, id, reply_id)?;
             Ok(json!({"comment": comment(&repo, &store, id)?}))
         }
         Call::SetCommentResolved { id, resolved } => {

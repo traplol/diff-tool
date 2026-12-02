@@ -341,8 +341,8 @@ fn replies_preserve_desktop_edits_and_can_resolve_the_same_thread() {
     assert_eq!(
         saved["replies"],
         json!([
-            {"author": "Agent", "body": "Changed the limit."},
-            {"author": "Agent", "body": "Checked the tests."}
+            {"id": 1, "author": "Agent", "body": "Changed the limit."},
+            {"id": 2, "author": "Agent", "body": "Checked the tests."}
         ])
     );
     assert!(agent.reply(&repo, id, "Agent", "   ", Some(false)).is_err());
@@ -355,6 +355,49 @@ fn replies_preserve_desktop_edits_and_can_resolve_the_same_thread() {
     let report = markdown(&repo, None, &[saved], &Locations::new(), false);
     assert!(report.contains("Reply from Agent"));
     assert!(report.contains("Checked the tests."));
+}
+
+#[test]
+fn legacy_replies_can_be_edited_and_deleted_without_reusing_ids() {
+    let t = Checkout::new();
+    let repo = t.repo();
+    let mut desktop = t.store();
+    let mut agent = t.store();
+    let id = desktop
+        .save(
+            &repo,
+            &json!({
+                "body": "Review request",
+                "replies": [
+                    {"author": "Human", "body": "First reply"},
+                    {"author": "Agent", "body": "Second reply"}
+                ]
+            }),
+            None,
+        )
+        .unwrap();
+    let before = desktop.note(&repo, id).unwrap().unwrap();
+    assert_eq!(before["replies"][0]["id"], 1);
+    assert_eq!(before["replies"][1]["id"], 2);
+    agent
+        .edit_reply(&repo, id, 1, "First reply", "Revised reply")
+        .unwrap();
+    assert!(desktop
+        .edit_reply(&repo, id, 1, "First reply", "Stale change")
+        .is_err());
+    desktop.delete_reply(&repo, id, 2).unwrap();
+    agent
+        .reply(&repo, id, "Agent", "Fresh reply", None)
+        .unwrap();
+    let after = desktop.note(&repo, id).unwrap().unwrap();
+    assert_eq!(after["body"], before["body"]);
+    assert_eq!(
+        after["replies"],
+        json!([
+            {"id": 1, "author": "Human", "body": "Revised reply"},
+            {"id": 3, "author": "Agent", "body": "Fresh reply"}
+        ])
+    );
 }
 
 #[test]

@@ -39,7 +39,7 @@ export function refreshOpenComment(notes) {
   openComment.status.replaceWith(commentStatus(note.resolved));
   openComment.status = openComment.location.querySelector(".status-chip");
   openComment.replies.replaceChildren();
-  appendReplies(openComment.replies, note);
+  appendReplies(openComment.replies, note, openComment.onReplyAction);
 }
 const memoryDrafts = new Map();
 
@@ -128,6 +128,24 @@ export function details(title, content) {
   dialog(title).append(el("pre", content));
   action("Close", close);
 }
+export function confirmDelete(title, message, remove) {
+  dialog(title).append(el("p", message));
+  const cancel = action("Cancel", close);
+  const topClose = dlg().querySelector(".dialog-top button");
+  const confirm = action(title, async () => {
+    cancel.disabled = topClose.disabled = true;
+    try {
+      await remove();
+      close();
+    } finally {
+      cancel.disabled = topClose.disabled = false;
+    }
+  }, "danger");
+  dlg().oncancel = (event) => {
+    if (confirm.disabled) event.preventDefault();
+  };
+  cancel.focus();
+}
 export function showBranchFile(hit, file, branch, note) {
   const body = dialog(labelPath(hit.path), "branch-source");
   body.append(
@@ -208,10 +226,16 @@ export function compose(note, callbacks, draftKey) {
   const originalBody = message.value;
   const originalReplacement = code?.value;
   const replies = el("div");
-  appendReplies(replies, note);
+  appendReplies(replies, note, callbacks.replyAction);
   body.append(replies);
   if (existing) {
-    openComment = { id: note.id, location, replies, status: location.querySelector(".status-chip") };
+    openComment = {
+      id: note.id,
+      location,
+      replies,
+      status: location.querySelector(".status-chip"),
+      onReplyAction: callbacks.replyAction,
+    };
     dlg().addEventListener("close", () => {
       if (openComment?.location === location) openComment = null;
     }, { once: true });
@@ -317,8 +341,8 @@ export function compose(note, callbacks, draftKey) {
   (code && !applied ? code : message).focus();
 }
 
-export function composeReply(note, post, draftKey) {
-  const body = dialog("Reply to comment", "popover");
+export function composeReply(note, save, draftKey, reply) {
+  const body = dialog(reply ? "Edit reply" : "Reply to comment", "popover");
   body.append(el("code", labelPath(note.path)));
   if (note.body) body.append(el("p", note.body));
   appendReplies(body, note);
@@ -329,28 +353,30 @@ export function composeReply(note, post, draftKey) {
   name.type = "text";
   name.autocomplete = "name";
   name.maxLength = 120;
-  name.value = draft?.author ?? authors.load() ?? "";
+  name.value = reply?.author ?? draft?.author ?? authors.load() ?? "";
+  name.readOnly = Boolean(reply);
   const author = el("label", "Author", "reply-author");
   author.append(name);
   body.append(author);
-  const message = inputArea(body, "Reply", draft?.body ?? "", 3);
+  const message = inputArea(body, "Reply", draft?.body ?? reply?.body ?? "", 3);
   name.oninput = message.oninput = () => {
     drafts.write(message.value ? { author: name.value, body: message.value } : null);
   };
 
   const cancel = action("Cancel", close);
   const topClose = dlg().querySelector(".dialog-top button");
-  const send = action("Post reply", async () => {
+  const send = action(reply ? "Save reply" : "Post reply", async () => {
     cancel.disabled = topClose.disabled = true;
     name.readOnly = message.readOnly = true;
     try {
-      await post(name.value, message.value);
-      authors.write(name.value.trim());
+      await save(name.value, message.value);
+      if (!reply) authors.write(name.value.trim());
       drafts.write(null);
       close();
     } finally {
       cancel.disabled = topClose.disabled = false;
-      name.readOnly = message.readOnly = false;
+      name.readOnly = Boolean(reply);
+      message.readOnly = false;
     }
   }, "primary");
   dlg().oncancel = (event) => {

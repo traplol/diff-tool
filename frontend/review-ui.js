@@ -154,19 +154,19 @@ export function noteDestination(state, note) {
   return null;
 }
 
-export function commentJumpPairs(state, note) {
+export function commentJumpPairs(state, note, preferAnchor = false) {
   const branch = note.right === WORKTREE ? note.left : note.right;
   const checkout = state.repo.checkout;
   const isCheckout = branch === checkout || (branch === "HEAD" && checkout.startsWith("HEAD@"));
   const choices = pairs(state.stack, checkout).map(([, pair]) => pair);
   const destination = noteDestination(state, note);
   const samePair = (a, b) => a[0] === b[0] && a[1] === b[1];
-  return [
-    isCheckout ? [checkout, WORKTREE] : null,
-    destination ? [destination.left, destination.right] : null,
-    choices.find((pair) => samePair(pair, [note.left, note.right])),
-    choices.find((pair) => pair[1] === branch),
-  ].filter(Boolean);
+  const working = isCheckout ? [checkout, WORKTREE] : null;
+  const anchor = destination ? [destination.left, destination.right] : null;
+  const original = choices.find((pair) => samePair(pair, [note.left, note.right]));
+  const related = choices.find((pair) => pair[1] === branch);
+  return (preferAnchor ? [anchor, original, working, related]
+    : [working, anchor, original, related]).filter(Boolean);
 }
 
 export function noteFileIndex(files, note) {
@@ -207,7 +207,7 @@ export function setFold(folds, note, collapsed) {
   else folds.set(note.id, collapsed);
 }
 
-export function appendReplies(container, note) {
+export function appendReplies(container, note, onAction) {
   if (!Array.isArray(note.replies) || !note.replies.length) return;
   const replies = document.createElement("ul");
   replies.className = "comment-replies";
@@ -218,7 +218,17 @@ export function appendReplies(container, note) {
     const body = document.createElement("p");
     author.textContent = reply.author;
     body.textContent = reply.body;
-    item.append(author, body);
+    item.append(author);
+    if (onAction && Number.isInteger(reply.id)) {
+      for (const [label, action] of [["Edit reply", "edit-reply"], ["Delete reply", "delete-reply"]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.onclick = () => onAction(action, note, reply);
+        item.append(button);
+      }
+    }
+    item.append(body);
     replies.append(item);
   }
   container.append(replies);

@@ -24,6 +24,16 @@ pub(crate) enum Operation {
         author: String,
         body: String,
     },
+    EditReply {
+        id: i64,
+        reply_id: i64,
+        expected_body: String,
+        body: String,
+    },
+    DeleteReply {
+        id: i64,
+        reply_id: i64,
+    },
     Resolve {
         id: i64,
         value: bool,
@@ -222,6 +232,13 @@ fn execute(
             store.save(&repo, &note, Some(&original))?;
         }
         Operation::Reply { id, author, body } => store.reply(&repo, id, &author, &body, None)?,
+        Operation::EditReply {
+            id,
+            reply_id,
+            expected_body,
+            body,
+        } => store.edit_reply(&repo, id, reply_id, &expected_body, &body)?,
+        Operation::DeleteReply { id, reply_id } => store.delete_reply(&repo, id, reply_id)?,
         Operation::Resolve { id, value } => {
             if !store.set_resolved(&repo, id, value)? {
                 return Err("This comment was deleted. Refresh the review.".into());
@@ -349,11 +366,27 @@ mod tests {
             .unwrap_err()
             .contains("changed"));
         call(Some(database), reply()).unwrap();
-        let current = store.note(&repo, id).unwrap().unwrap();
+        call(
+            Some(database),
+            Operation::EditReply {
+                id,
+                reply_id: 1,
+                expected_body: "I will take this.".into(),
+                body: "I took this.".into(),
+            },
+        )
+        .unwrap();
+        let current =
+            call(Some(database), Operation::List { after_id: 0 }).unwrap()["notes"][0].clone();
         assert_eq!(
             current["replies"],
-            json!([{"author":"Reviewer","body":"I will take this."}])
+            json!([{"id":1,"author":"Reviewer","body":"I took this."}])
         );
         assert_eq!(current["resolved"], false);
+        call(Some(database), Operation::DeleteReply { id, reply_id: 1 }).unwrap();
+        assert_eq!(
+            store.note(&repo, id).unwrap().unwrap()["replies"],
+            json!([])
+        );
     }
 }

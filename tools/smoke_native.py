@@ -125,6 +125,9 @@ class Driver:
         self.call("POST", f"/element/{el}/click", {})
 
     def double_click(self, selector, text):
+        self.pointer_click(selector, text, button=0, count=2)
+
+    def pointer_click(self, selector, text, button, count=1):
         el = self.find(selector, text, False)
         point = self.script("""
             const el = arguments[0].querySelector('td') || arguments[0];
@@ -141,11 +144,11 @@ class Driver:
                 "y": point[1],
             }
         ]
-        for _ in range(2):
+        for _ in range(count):
             actions.extend(
                 [
-                    {"type": "pointerDown", "button": 0},
-                    {"type": "pointerUp", "button": 0},
+                    {"type": "pointerDown", "button": button},
+                    {"type": "pointerUp", "button": button},
                 ]
             )
         self.call(
@@ -286,6 +289,16 @@ def exercise(d, repo, screenshot):
     d.fill("dialog textarea", "I checked the capacity.")
     d.click("#dialog-actions button", "Post reply")
     d.expect_text(ACTIVE, "I checked the capacity.")
+    d.click(f"{NOTES} .comment-replies button", "Edit reply")
+    d.fill("dialog textarea", "I verified the capacity.")
+    d.click("#dialog-actions button", "Save reply")
+    d.expect_text(ACTIVE, "I verified the capacity.")
+    d.click(f"{NOTES} .comment-replies button", "Delete reply")
+    d.click("#dialog-actions button", "Delete reply")
+    d.wait(f"!document.querySelector('{NOTES} .comment-replies')")
+    d.pointer_click(f"{NOTES} .bl-body", "Confirm the metrics capacity", button=2)
+    d.click("[role=menuitem]", "Reply")
+    d.click("#dialog-actions button", "Cancel")
     if screenshot:
         screenshot.parent.mkdir(parents=True, exist_ok=True)
         screenshot.write_bytes(base64.b64decode(d.call("GET", "/screenshot")))
@@ -308,20 +321,37 @@ def exercise(d, repo, screenshot):
     d.click("[data-tab='Comments']")
     d.expect_text("#note-table", "Confirm the metrics capacity")
     d.double_click("#note-table tbody tr", "Confirm the metrics capacity")
+    d.expect_text(f"{NOTES} .bl-body", "Confirm the metrics capacity")
+    d.wait("!document.querySelector('dialog[open]') && document.querySelector('#comments').hidden")
+    d.click("#go-back")
+    d.expect_text("#note-table", "Confirm the metrics capacity")
+    d.click("#go-back")
+    d.expect_text("#filename", "history.txt")
+    d.wait("document.querySelector(arguments[0])?.scrollTop >= 3199", f"{ACTIVE} .cm-scroller")
+    d.click("#go-forward")
+    d.expect_text("#note-table", "Confirm the metrics capacity")
+    d.click("#go-forward")
+    d.expect_text(f"{NOTES} .bl-body", "Confirm the metrics capacity")
+    d.click(f"{NOTES} .bl-disclosure")
+    d.click("#go-back")
+    d.pointer_click("#note-table tbody tr", "Confirm the metrics capacity", button=2)
+    d.click("[role=menuitem]", "Edit comment")
     d.wait(
         "document.querySelector('dialog[open] textarea')?.value.includes('Confirm the metrics capacity')"
     )
-    d.fill("dialog textarea", "Use the documented metrics capacity")
+    edited_comment = "use the documented metrics capacity"
+    d.fill("dialog textarea", edited_comment)
     d.click("#dialog-actions button", "Save", False)
-    d.expect_text("#note-table", "Use the documented metrics capacity")
-    d.click("#note-table tbody td", "Use the documented metrics capacity", False)
+    d.expect_text("#note-table", edited_comment)
+    d.click("#note-table tbody td", edited_comment, False)
     (repo / "cache.txt").write_text("capacity = six\n", encoding="utf-8")
     d.click("#show-diff")
     d.expect_text("#page-title", "Working tree review")
     d.expect_text(ACTIVE, "capacity = six")
     d.click("#jump-open-original")
     d.wait(
-        "document.querySelector('dialog[open] textarea')?.value === 'Use the documented metrics capacity'"
+        "document.querySelector('dialog[open] textarea')?.value === arguments[0]",
+        edited_comment,
     )
     d.click("dialog [aria-label=Close]")
     d.click("#stack-review")
@@ -337,7 +367,7 @@ def exercise(d, repo, screenshot):
         f"{NOTES} .bl-disclosure",
     )
     d.click(f"{NOTES} .bl-disclosure")
-    d.expect_text(ACTIVE, "Use the documented metrics capacity")
+    d.expect_text(ACTIVE, edited_comment)
     d.click(f"{NOTES} button", "Resolve")
     d.wait(
         "document.querySelector(arguments[0])?.getAttribute('aria-expanded') === 'false'",
@@ -345,16 +375,17 @@ def exercise(d, repo, screenshot):
     )
     d.click("[data-tab='Comments']")
     d.wait(
-        "!document.querySelector('#note-table').innerText.includes('Use the documented metrics capacity')"
+        "!document.querySelector('#note-table').innerText.includes(arguments[0])",
+        edited_comment,
     )
     d.click("#filters button", "Resolved")
-    d.expect_text("#note-table", "Use the documented metrics capacity")
+    d.expect_text("#note-table", edited_comment)
     d.click("#export")
-    d.preview(includes=["Use the documented metrics capacity"])
+    d.preview(includes=[edited_comment])
     d.click("dialog input[type=checkbox]")
-    d.preview(excludes=["Use the documented metrics capacity"])
+    d.preview(excludes=[edited_comment])
     d.click("dialog input[type=checkbox]")
-    d.preview(includes=["Use the documented metrics capacity"])
+    d.preview(includes=[edited_comment])
     d.click("dialog [aria-label=Close]")
     d.click("[data-tab='Commits']")
     d.expect_text("#commit-table", "feature/policy")
@@ -373,7 +404,8 @@ def exercise(d, repo, screenshot):
     d.click("#suggest")
     d.wait("document.querySelectorAll('dialog[open] textarea').length === 2")
     d.fill("#dialog-body label:first-of-type textarea", "revised suggestion")
-    d.fill("#dialog-body label:last-of-type textarea", "A suggestion to follow")
+    suggestion_comment = "a suggestion to follow"
+    d.fill("#dialog-body label:last-of-type textarea", suggestion_comment)
     d.click("#dialog-actions button", "Save suggestion")
     d.expect_text(ACTIVE, "revised suggestion")
     d.click(f"{NOTES} button", "Apply to working file")
@@ -389,16 +421,21 @@ def exercise(d, repo, screenshot):
     d.wait("!document.querySelector('#file-list').innerText.includes('new.txt')")
     d.click("#pair option", "Full stack", False)
     d.click("#file-list button", "new.txt", False)
-    d.expect_text(ACTIVE, "A suggestion to follow")
+    d.expect_text(ACTIVE, suggestion_comment)
     d.click("#export")
-    d.preview(includes=["A suggestion to follow", "Committed in", "revised suggestion"])
+    d.preview(includes=[suggestion_comment, "Committed in", "revised suggestion"])
     d.click("dialog input[type=checkbox]")
     d.preview(
-        includes=["A suggestion to follow"],
-        excludes=["Use the documented metrics capacity"],
+        includes=[suggestion_comment],
+        excludes=[edited_comment],
     )
+    d.click("dialog [aria-label=Close]")
+    d.pointer_click(f"{NOTES} .bl-body", suggestion_comment, button=2)
+    d.click("[role=menuitem]", "Delete comment…")
+    d.click("#dialog-actions button", "Delete comment")
+    d.wait(f"!document.querySelector('{NOTES}')")
     print(
-        "Passed stack, diff, line selection, comment editing and resolution, Markdown filters, "
+        "Passed stack, diff, line selection, comment and reply CRUD, context menus, navigation history, Markdown filters, "
         "commits, working tree, suggestion apply, and staging/commit tracking."
     )
 

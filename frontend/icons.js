@@ -17,6 +17,7 @@ const paths = {
   edit: "m14 5 5 5M4 20l5-1L21 7l-5-5L4 14Z",
   down: "m6 9 6 6 6-6",
   arrow: "M4 12h16m-6-6 6 6-6 6",
+  back: "M20 12H4m6-6-6 6 6 6",
   "expand-up": "M4 4h16M7 16l5-5 5 5m-5-5v10",
   "expand-down": "M4 20h16M7 8l5 5 5-5m-5 5V3",
   expand: "M6 9l6-6 6 6M6 15l6 6 6-6",

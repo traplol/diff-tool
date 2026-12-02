@@ -22,6 +22,7 @@ test("comment jumps select the current working tree before the saved branch", ()
   };
   const note = { id: 1, left: "refs/heads/main", right: "refs/heads/topic", left_tip: "a", head: "b" };
   assert.deepEqual(commentJumpPairs(state, note)[0], ["refs/heads/topic", WORKTREE]);
+  assert.deepEqual(commentJumpPairs(state, note, true)[0], ["refs/heads/main", "refs/heads/topic"]);
   state.repo.checkout = "refs/heads/other";
   assert.deepEqual(commentJumpPairs(state, note)[0], ["refs/heads/main", "refs/heads/topic"]);
 });

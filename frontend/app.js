@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   canExpandFile,
+  commentContextMenu,
   contextMenu,
   createDiff,
   isContextMenuKey,
@@ -16,6 +17,7 @@ import {
   commentStatus,
   compose,
   composeReply,
+  confirmDelete,
   details,
   preview,
   refreshOpenComment,
@@ -56,6 +58,9 @@ let fileTree;
 let notesPollInFlight = false;
 const positions = new Map(),
   folds = new Map();
+const historyEntries = [];
+let historyIndex = -1;
+let historyBusy = false;
 const files = () => state?.comparison?.files ?? [];
 const currentFile = () => files()[fileIndex];
 const names = ["Changes", "Commits", "Comments"];
@@ -152,6 +157,98 @@ function leaveFile() {
   $("full-file").disabled = true;
   contextButton({ full: false, expanded: false });
 }
+const samePair = (a, b) => a[0] === b[0] && a[1] === b[1];
+const tableScroll = () => $(tab.toLowerCase()).querySelector(".table-wrap");
+
+function captureLocation() {
+  if (!state) return;
+  const file = currentFile();
+  return {
+    root: state.repo.root,
+    pair: state.pair,
+    tab,
+    file: file && { path: file.path, group: file.group },
+    editorVersion: positionKey(),
+    position: tab === "Changes" ? editor?.getHistoryPosition() : undefined,
+    fileFilter: $("filter").value,
+    selectedNote,
+    openFilter,
+    scope: $("scope").value,
+    scroll: tableScroll()?.scrollTop,
+  };
+}
+
+function historyButtons() {
+  $("go-back").disabled = historyBusy || loading || historyIndex < 1;
+  $("go-forward").disabled = historyBusy || loading || historyIndex >= historyEntries.length - 1;
+}
+
+async function visit(run, jumpKey) {
+  if (historyBusy || loading || editLock) return;
+  const before = captureLocation();
+  const previous = historyEntries[historyIndex];
+  if (before) {
+    if (previous) historyEntries[historyIndex] = { ...before, jumpKey: previous.jumpKey };
+    else historyIndex = historyEntries.push(before) - 1;
+  }
+  historyBusy = true;
+  historyButtons();
+  try {
+    return await run();
+  } finally {
+    const after = captureLocation();
+    if (after && (
+      !before || before.root !== after.root || !samePair(before.pair, after.pair) ||
+      before.tab !== after.tab || before.file?.path !== after.file?.path ||
+      before.file?.group !== after.file?.group ||
+      (jumpKey != null && jumpKey !== previous?.jumpKey)
+    )) {
+      historyEntries.splice(++historyIndex, historyEntries.length, { ...after, jumpKey });
+    }
+    historyBusy = false;
+    historyButtons();
+  }
+}
+
+async function traverseHistory(direction) {
+  if (historyBusy || loading || editLock) return;
+  const index = historyIndex + direction;
+  const location = historyEntries[index];
+  if (!location) return;
+  const before = captureLocation();
+  historyEntries[historyIndex] = { ...before, jumpKey: historyEntries[historyIndex].jumpKey };
+  historyBusy = true;
+  historyButtons();
+  try {
+    if (location.root !== before.root || !samePair(location.pair, before.pair)) {
+      await changeWorkspace("open", { path: location.root, pair: location.pair }, { deferFile: true });
+      if (state.repo.root !== location.root || !samePair(state.pair, location.pair))
+        throw Error("This comparison is no longer available.");
+    }
+    if (location.tab === "Changes" || currentFile()?.path !== location.file?.path ||
+        currentFile()?.group !== location.file?.group) leaveFile();
+    $("filter").value = location.fileFilter;
+    $("scope").value = location.scope;
+    openFilter = location.openFilter;
+    selectedNote = location.selectedNote;
+    fileIndex = files().findIndex((file) =>
+      file.path === location.file?.path && file.group === location.file?.group);
+    if (fileIndex < 0 && location.file) fileIndex = visibleFiles()[0] ?? -1;
+    await navigate(location.tab);
+    if (positionKey() === location.editorVersion && location.position)
+      await editor?.restoreHistoryPosition(location.position);
+    const table = tableScroll();
+    if (table) table.scrollTop = location.scroll ?? 0;
+    if (tab === "Changes") revealFileInTree(fileIndex);
+    historyIndex = index;
+  } finally {
+    historyBusy = false;
+    historyButtons();
+  }
+}
+on("go-back", () => traverseHistory(-1));
+on("go-forward", () => traverseHistory(1));
+
 function choiceIndex() {
   return pairs(state.stack, state.repo.checkout).findIndex(
     ([, p]) => p[0] === state.pair[0] && p[1] === state.pair[1],
@@ -161,6 +258,7 @@ function choiceIndex() {
 async function changeWorkspace(op, args, { deferFile = false } = {}) {
   if (loading || editLock) return;
   loading = true;
+  historyButtons();
   $("app").setAttribute("aria-busy", "true");
   status("Reading Git changes…");
   try {
@@ -288,6 +386,7 @@ async function changeWorkspace(op, args, { deferFile = false } = {}) {
     status(warning || "Comparison up to date", !!warning);
   } finally {
     loading = false;
+    historyButtons();
     $("app").removeAttribute("aria-busy");
     if (state) $("pair").selectedIndex = choiceIndex();
     if (op === "open") refreshMcpStatus();
@@ -296,7 +395,7 @@ async function changeWorkspace(op, args, { deferFile = false } = {}) {
 async function choose() {
   if (loading) return;
   const path = await invoke("choose_repository");
-  if (path) await changeWorkspace("open", { path });
+  if (path) await visit(() => changeWorkspace("open", { path }));
 }
 function refresh() {
   if (state)
@@ -304,7 +403,7 @@ function refresh() {
 }
 function selectPair(i) {
   const pair = pairs(state.stack, state.repo.checkout)[i]?.[1];
-  if (pair) return changeWorkspace("compare", { pair });
+  if (pair && !samePair(pair, state.pair)) return visit(() => changeWorkspace("compare", { pair }));
 }
 function setWidth(width) {
   document.documentElement.style.setProperty(
@@ -389,7 +488,7 @@ function buildFileTree(source) {
   const rows = (source ?? []).map((f, i) => {
     const path = labelPath(f.path),
       parts = path.split("/");
-    const b = button("", handle(() => pick(i, true)), "file-item");
+    const b = button("", handle(() => visit(() => pick(i, true))), "file-item");
     b.dataset.file = i;
     b.title = f.old !== f.path ? labelPath(f.old) + " → " + path : path;
     b.setAttribute("aria-label", b.title);
@@ -624,7 +723,12 @@ async function update(op, args, snapshot = state.snapshot) {
         true,
       );
     } else {
-      status(op === "reply" ? "Reply posted" : op === "delete" ? "Comment deleted" : "Review saved");
+      status({
+        reply: "Reply posted",
+        edit_reply: "Reply saved",
+        delete_reply: "Reply deleted",
+        delete: "Comment deleted",
+      }[op] ?? "Review saved");
     }
   } finally {
     editLock = false;
@@ -670,20 +774,33 @@ function editNote(note) {
       save: (body, suggestion) =>
         update("edit", { original: note, body, suggestion }, snapshot),
       remove: () => update("delete", { id: note.id }, snapshot),
+      replyAction: handle(noteAction),
     },
     draftKey,
   );
 }
-function replyToNote(note) {
+function replyToNote(note, reply) {
   const snapshot = state.snapshot;
-  const key = JSON.stringify([state.repo.root, state.live_wsl_review, note.id]);
-  composeReply(note, (author, body) => update("reply", { id: note.id, author, body }, snapshot), key);
+  const key = JSON.stringify([state.repo.root, state.live_wsl_review, note.id, ...(reply ? [reply.id] : [])]);
+  const save = (author, body) => reply
+    ? update("edit_reply", { id: note.id, reply_id: reply.id, expected_body: reply.body, body }, snapshot)
+    : update("reply", { id: note.id, author, body }, snapshot);
+  composeReply(note, save, key, reply);
 }
-async function noteAction(action, projected) {
+async function noteAction(action, projected, reply) {
   const note = state.notes.find((n) => n.id === projected.id);
   if (!note) throw Error("This comment has been removed.");
   if (action === "edit") return editNote(note);
   if (action === "reply") return replyToNote(note);
+  if (action === "edit-reply") return replyToNote(note, reply);
+  if (action === "delete" || action === "delete-reply") {
+    const snapshot = state.snapshot;
+    return action === "delete"
+      ? confirmDelete("Delete comment", "Delete this comment and its replies?", () =>
+          update("delete", { id: note.id }, snapshot))
+      : confirmDelete("Delete reply", "Delete this reply?", () =>
+          update("delete_reply", { id: note.id, reply_id: reply.id }, snapshot));
+  }
   if (action === "apply") {
     await update("apply", { original: note, file: fileIndex });
     await refresh();
@@ -692,15 +809,18 @@ async function noteAction(action, projected) {
   if (action === "resolve" || action === "reopen")
     await update("resolve", { id: note.id, value: action === "resolve" });
 }
-async function jumpToNote(note) {
+function jumpToNote(note, preferAnchor = true) {
+  return visit(() => openNoteAnchor(note, preferAnchor), `comment:${note.id}:${preferAnchor}`);
+}
+
+async function openNoteAnchor(note, preferAnchor) {
   if (loading || editLock) return;
-  const preferred = commentJumpPairs(state, note)[0];
+  const preferred = commentJumpPairs(state, note, preferAnchor)[0];
   await changeWorkspace("open", { path: state.repo.root, pair: preferred }, { deferFile: true });
   note = state.notes.find((current) => current.id === note.id);
   if (!note) throw Error("This comment has been removed.");
-  const samePair = (a, b) => a[0] === b[0] && a[1] === b[1];
   const visited = new Set();
-  for (const pair of commentJumpPairs(state, note)) {
+  for (const pair of commentJumpPairs(state, note, preferAnchor)) {
     const key = JSON.stringify(pair);
     if (visited.has(key)) continue;
     visited.add(key);
@@ -713,7 +833,7 @@ async function jumpToNote(note) {
       : -1;
     const latest = noteFileIndex(files(), note);
     // A partially staged file can have newer edits than its verified staged anchor.
-    const newer = exact >= 0 && files()[exact].group === "Staged" &&
+    const newer = !preferAnchor && exact >= 0 && files()[exact].group === "Staged" &&
       latest >= 0 && files()[latest].group === "Unstaged" &&
       (files()[latest].path === files()[exact].path || files()[latest].old === files()[exact].path);
     const index = exact >= 0 && !newer ? exact : latest;
@@ -815,9 +935,22 @@ function renderComments() {
       summary.title = shown.summary;
       row.append(el("td", shown.lines, "comment-range"), chip, summary);
       row.onclick = row.onfocus = () => select(n.id);
-      row.ondblclick = () => editNote(n);
+      const jump = handle(() => jumpToNote(n));
+      const openMenu = (position) => {
+        select(n.id);
+        commentContextMenu(position, n, handle(noteAction), { jump });
+      };
+      row.ondblclick = jump;
+      row.oncontextmenu = (e) => {
+        e.preventDefault();
+        openMenu(e);
+      };
       row.onkeydown = (e) => {
-        if (e.key === "Enter") editNote(n);
+        if (e.key === "Enter") jump();
+        if (!isContextMenuKey(e)) return;
+        e.preventDefault();
+        const { left, bottom } = row.getBoundingClientRect();
+        openMenu({ target: row, clientX: left + 12, clientY: bottom });
       };
       return row;
     }),
@@ -1008,28 +1141,34 @@ const palette = setupSearchPalette({
   async openHit(hit) {
     if (loading || editLock || hit.snapshot !== state.snapshot)
       throw Error("The review changed. Open search again.");
-    const root = state.repo.root;
-    const valid = () => root === state.repo.root && !$("dialog").open;
     if (hit.kind === "comment") {
       const note = state.notes.find((note) => note.id === hit.id);
-      if (note) await jumpToNote(note);
-    } else if (hit.kind === "commit" || hit.kind === "branch") {
-      if (!state.pair.every((ref, i) => ref === hit.pair[i]))
-        await changeWorkspace("compare", { pair: hit.pair });
-      if (!valid() || !state.pair.every((ref, i) => ref === hit.pair[i]))
-        throw Error("This comparison is no longer available.");
-      if (hit.kind === "commit") {
-        await navigate("Commits");
-        const token = state.snapshot;
-        const data = await request("details", { sha: hit.sha });
-        if (valid() && state.snapshot === token) details("Commit details", data);
-      } else {
-        await navigate("Changes");
-        $("pair").focus();
-      }
-    } else {
-      await openSearchHit(hit, valid);
+      return note && jumpToNote(note, false);
     }
+    const jumpKey = hit.row != null || hit.line != null
+      ? JSON.stringify([hit.side, hit.row, hit.line, hit.from, hit.to])
+      : undefined;
+    await visit(async () => {
+      const root = state.repo.root;
+      const valid = () => root === state.repo.root && !$("dialog").open;
+      if (hit.kind === "commit" || hit.kind === "branch") {
+        if (!samePair(state.pair, hit.pair))
+          await changeWorkspace("compare", { pair: hit.pair });
+        if (!valid() || !samePair(state.pair, hit.pair))
+          throw Error("This comparison is no longer available.");
+        if (hit.kind === "commit") {
+          await navigate("Commits");
+          const token = state.snapshot;
+          const data = await request("details", { sha: hit.sha });
+          if (valid() && state.snapshot === token) details("Commit details", data);
+        } else {
+          await navigate("Changes");
+          $("pair").focus();
+        }
+      } else {
+        await openSearchHit(hit, valid);
+      }
+    }, jumpKey);
   },
 });
 function openPalette(opener) {
@@ -1047,7 +1186,7 @@ on("edit-stack", () =>
   stackDialog(
     state,
     (base, branch) => request("discover", { base, branch }),
-    (refs) => changeWorkspace("set_stack", { refs }),
+    (refs) => visit(() => changeWorkspace("set_stack", { refs })),
   ),
 );
 on("split", () => setMode("split", true));
@@ -1068,7 +1207,7 @@ on("reply-comment", () => {
 });
 on("show-diff", () => {
   const n = state.notes.find((n) => n.id === selectedNote);
-  if (n) return jumpToNote(n);
+  if (n) return jumpToNote(n, false);
 });
 $("pair").onchange = handle(() => selectPair($("pair").selectedIndex));
 $("scope").onchange = renderComments;
@@ -1079,7 +1218,7 @@ for (const b of $("filters").children)
   };
 for (const b of $("nav").querySelectorAll("button")) {
   b.disabled = true;
-  b.onclick = handle(() => navigate(b.dataset.tab));
+  b.onclick = handle(() => visit(() => navigate(b.dataset.tab)));
   b.onkeydown = (event) => {
     const i = names.indexOf(b.dataset.tab);
     const next = {
@@ -1187,24 +1326,26 @@ document.addEventListener(
       !e.target.closest("input, select, textarea, [role=menu]")
     ) {
       e.preventDefault();
-      await navigate("Changes");
-      const ids = Array.from(
-        $("file-list").querySelectorAll("button[data-file]"),
-      )
-        .filter(
-          (b) => b.getClientRects().length && !b.closest("details:not([open])"),
+      return visit(async () => {
+        await navigate("Changes");
+        const ids = Array.from(
+          $("file-list").querySelectorAll("button[data-file]"),
         )
-        .map((b) => Number(b.dataset.file));
-      if (!ids.length) return;
-      const direction = e.key === "ArrowDown" ? 1 : -1,
-        from = ids.indexOf(fileIndex);
-      const next =
-        from < 0
-          ? direction > 0
-            ? 0
-            : ids.length - 1
-          : (from + direction + ids.length) % ids.length;
-      await pick(ids[next], true);
+          .filter(
+            (b) => b.getClientRects().length && !b.closest("details:not([open])"),
+          )
+          .map((b) => Number(b.dataset.file));
+        if (!ids.length) return;
+        const direction = e.key === "ArrowDown" ? 1 : -1,
+          from = ids.indexOf(fileIndex);
+        const next =
+          from < 0
+            ? direction > 0
+              ? 0
+              : ids.length - 1
+            : (from + direction + ids.length) % ids.length;
+        await pick(ids[next], true);
+      });
     }
   }),
 );
@@ -1212,5 +1353,5 @@ setMode("unified");
 setInterval(refreshNotes, 1000);
 for (const id of ["export", "edit-stack", "refresh"]) $(id).disabled = true;
 handle(async () =>
-  changeWorkspace("open", { path: await invoke("startup_path") }),
+  visit(async () => changeWorkspace("open", { path: await invoke("startup_path") })),
 )();

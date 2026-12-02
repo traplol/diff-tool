@@ -393,6 +393,21 @@ class CommentBlock extends WidgetType {
         (note.resolved ? "Resolved " : "Open ") +
         (isSuggestion ? "suggestion" : "comment");
       if (!this.hidden) card.dataset.note = note.id;
+      const openMenu = (position) => commentContextMenu(position, note, this.controller.action, {
+        canApply: this.controller.canApply(note),
+      });
+      card.oncontextmenu = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openMenu(event);
+      };
+      card.onkeydown = (event) => {
+        if (!isContextMenuKey(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const { left, bottom } = event.target.getBoundingClientRect();
+        openMenu({ target: event.target, clientX: left, clientY: bottom });
+      };
       const head = element("div", "bl-card-head");
       const toggle = button(title, () => this.controller.toggle(note));
       toggle.className = "bl-disclosure";
@@ -413,7 +428,7 @@ class CommentBlock extends WidgetType {
           proposed.setAttribute("aria-label", "Suggested change");
           card.append(original, proposed);
         }
-        appendReplies(card, note);
+        appendReplies(card, note, this.controller.action);
         const actions = element("div", "bl-card-actions");
         actions.append(
           button("Reply", () => this.controller.action("reply", note)),
@@ -450,6 +465,19 @@ class CommentBlock extends WidgetType {
 
 export function isContextMenuKey(e) {
   return e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
+}
+
+export function commentContextMenu(position, note, action, { jump, canApply } = {}) {
+  const resolution = note.resolved ? "Reopen" :
+    note.target_branch && !note.applied_location ? "Dismiss suggestion" : "Resolve";
+  return contextMenu(position, [
+    ...(jump ? [["Jump to comment", jump]] : []),
+    ["Edit comment", () => action("edit", note)],
+    ["Reply", () => action("reply", note)],
+    [resolution, () => action(note.resolved ? "reopen" : "resolve", note)],
+    ...(canApply ? [["Apply to working file", () => action("apply", note)]] : []),
+    ["Delete comment…", () => action("delete", note)],
+  ]);
 }
 
 export function contextMenu(event, items) {
@@ -579,7 +607,7 @@ export function createDiff(parent, options) {
   const controller = {
     folded: (n) => folds.get(n.id) ?? !!n.resolved,
     canApply: (n) => !!options.canApply?.(n),
-    action: (action, note) => options.onAction?.(action, note),
+    action: (action, note, reply) => options.onAction?.(action, note, reply),
     toggle(note) {
       setFold(folds, note, !controller.folded(note));
       refreshNotes();
@@ -1219,12 +1247,12 @@ export function createDiff(parent, options) {
     };
   }
 
-  function rebuildContext(anchor, restored) {
+  function rebuildContext(anchor, restored, savedPosition) {
     const split = layout.split,
       previous = lines,
       saved = position();
     const next = displayContext(patch, gaps, expanded, contents);
-    const restore = remapPosition(saved, previous, next.lines);
+    const restore = savedPosition ?? remapPosition(saved, previous, next.lines);
     if (anchor) {
       const control = next.controls.find((c) => c.gap === anchor.gap);
       if (control) {
@@ -1248,7 +1276,7 @@ export function createDiff(parent, options) {
       const current = lines[numbered.new.get(explicitHit.line.new)];
       explicitHit = current ? { ...explicitHit, line: current } : undefined;
     }
-    if (retainsPanes) {
+    if (retainsPanes && !savedPosition) {
       // Catch the other layout up when opened, outside expansion's hot path.
       updateContextRows(layout);
       restorePosition(restore, { restored });
@@ -1614,6 +1642,25 @@ export function createDiff(parent, options) {
     },
     getPosition() {
       return remapPosition(position(), lines, patch);
+    },
+    getHistoryPosition() {
+      return {
+        view: position(),
+        full,
+        expanded: Array.from(expanded, ([key, value]) => [key, { ...value }]),
+      };
+    },
+    async restoreHistoryPosition(saved) {
+      if (saved.expanded.length) await loadContents();
+      if (disposed) return;
+      full = saved.full;
+      for (const [key, value] of saved.expanded) expanded.set(key, { ...value });
+      if (expanded.size) rebuildContext(null, undefined, saved.view);
+      else {
+        selection = saved.view.selection;
+        showLayout(layout.split, saved.view);
+        options.onContextChange?.({ full, expanded: false });
+      }
     },
     jump(id) {
       const row = layout.anchorRows.get(id);
