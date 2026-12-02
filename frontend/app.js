@@ -7,6 +7,7 @@ import {
 } from "./editor.js";
 import { localPaletteHits, metadataHits, setupSearchPalette } from "./search-palette.js";
 import { icon } from "./icons.js";
+import { monitorMcpStatus } from "./mcp-status.js";
 import "./editor.css";
 import {
   $,
@@ -76,6 +77,7 @@ const status = (message = "", error = false) => {
   $("status").title = message;
   $("status").classList.toggle("error", error);
 };
+const refreshMcpStatus = monitorMcpStatus($("mcp-status"));
 const handle =
   (fn) =>
   async (...args) => {
@@ -195,14 +197,14 @@ async function changeWorkspace(op, args, { deferFile = false } = {}) {
     $("find").disabled = false;
     const name = basename(state.repo.root);
     const repoPath = $("repo-path");
-    repoPath.textContent = repoPath.title = labelPath(state.repo.root);
+    repoPath.textContent = repoPath.title = labelPath(state.repo_display_path);
     repoPath.hidden = false;
     document.title = name + " · Branchline";
     $("crumb").textContent = name;
     $("repo-name").textContent = name;
     $("project-initial").textContent =
       Array.from(name)[0]?.toUpperCase() || "•";
-    $("choose").title = state.repo.root;
+    $("choose").title = repoPath.title;
     if (op === "open" && pending === preferenceWrite) {
       setWidth(state.width);
       setMode(state.diff_layout);
@@ -287,6 +289,7 @@ async function changeWorkspace(op, args, { deferFile = false } = {}) {
     loading = false;
     $("app").removeAttribute("aria-busy");
     if (state) $("pair").selectedIndex = choiceIndex();
+    if (op === "open") refreshMcpStatus();
   }
 }
 async function choose() {

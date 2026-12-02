@@ -67,6 +67,8 @@ The endpoint is `http://127.0.0.1:8765/mcp`. On Windows, run `branchline.exe --m
 
 When you open a checkout in the desktop app, Branchline checks the configured port. It reuses an existing Branchline MCP server or starts one in the background. The server stays running when you close the desktop windows. Every checkout you open is added to the running server and appears in `list_repositories` immediately. This works with native Windows paths, WSL UNC paths in the Windows app, and Linux paths (including `/mnt/c/...`) in the WSL app. Automatically added checkouts stay available until the server stops. Set `"mcp_auto_start": false` in Branchline's `config.json` to start the server manually.
 
+The desktop footer shows the configured MCP port and whether the server is running. **MCP client active** means a client sent a request in the last minute. When the desktop app and server run in WSL, a Windows MCP client can connect to the WSL server through localhost. Its comments and suggestions go into the WSL review database and appear in the desktop app.
+
 One endpoint can serve multiple checkouts and agents. Pass checkout paths as separate arguments, or configure names in Branchline's `config.json` and start with `branchline --mcp`.
 
 ```json
@@ -81,7 +83,7 @@ One endpoint can serve multiple checkouts and agents. Pass checkout paths as sep
 
 Command-line checkout paths override the configured list and use their absolute paths as IDs. With neither, the server serves the current checkout. Agents can call `list_repositories` to see each ID and its checkout path. With multiple checkouts, every repository tool requires the exact `repoId`, including calls to read, reply to, or resolve a comment. Worktrees have their own checkout entries and review state. Desktop window focus has no effect on which checkout an agent targets. Restart the MCP server to reload the startup list after editing `mcp_repositories`.
 
-On Windows, MCP checkout paths and path-based repository IDs use backslashes, including for WSL UNC paths. Both separators work when looking up a path-based ID. Configured IDs keep their exact spelling. Changed-file paths use Git's forward slashes. `get_patch` and `create_comment` also accept mixed separators when there is no exact Git path match.
+On Windows, checkout paths in the GUI and MCP use backslashes, including WSL UNC paths. Both separators work when looking up a path-based MCP ID. Configured IDs keep their exact spelling. When the Windows desktop registers a checkout with a WSL MCP server, the server resolves share paths for its own distribution to Linux paths. Changed-file paths use Git's forward slashes. `get_patch` and `create_comment` also accept mixed separators when there is no exact Git path match.
 
 Pass `--port`, set `BRANCHLINE_MCP_PORT`, or add `"mcp_port": 8765` to Branchline's `config.json`, in that order of precedence. The default is `8765`. The config file is under `$XDG_CONFIG_HOME/branchline` or `~/.config/branchline` on Linux, and `%APPDATA%\Branchline` on Windows. The server runs offline and listens only on IPv4 loopback. By default, local clients can connect without credentials. To require a token, set `BRANCHLINE_MCP_TOKEN` before starting Branchline and configure the client to send `Authorization: Bearer <token>`.
 

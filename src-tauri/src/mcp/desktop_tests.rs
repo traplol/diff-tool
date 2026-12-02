@@ -53,7 +53,7 @@ fn free_prelaunch_probe_releases_the_port_before_spawn() {
     let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = reservation.local_addr().unwrap();
     drop(reservation);
-    assert!(matches!(probe(addr, true), Ok(Listener::Free)));
+    assert_eq!(probe(addr, true, None), Ok(StatusState::Stopped));
     let _child_listener = TcpListener::bind(addr).unwrap();
 }
 
@@ -68,13 +68,10 @@ fn existing_listener_keeps_the_http_timeout_in_both_phases() {
         );
         // The HTTP response can take longer than the 25 ms connection poll.
         let started = Instant::now();
-        let result = probe(addr, before_launch).map(|listener| match listener {
-            Listener::Free => "Free",
-            Listener::Branchline => "Branchline",
-        });
+        let result = probe(addr, before_launch, None);
         assert_eq!(
             result,
-            Ok("Branchline"),
+            Ok(StatusState::Running),
             "before_launch={before_launch}, elapsed={:?}",
             started.elapsed()
         );
@@ -98,7 +95,7 @@ fn wrong_or_malformed_listeners_are_not_treated_as_free() {
             ("401 Unauthorized", "x-branchline-mcp: 0\r\n", ""),
         ] {
             let (addr, server) = reply(status, headers, body, Duration::ZERO);
-            let error = probe(addr, before_launch).err().unwrap();
+            let error = probe(addr, before_launch, None).err().unwrap();
             assert!(error.contains("is in use"), "{error}");
             server.join().unwrap();
         }
@@ -114,10 +111,10 @@ fn authenticated_listener_identity_does_not_bypass_registration_denial() {
             "",
             Duration::ZERO,
         );
-        assert!(matches!(
-            probe(addr, before_launch),
-            Ok(Listener::Branchline)
-        ));
+        assert_eq!(
+            probe(addr, before_launch, None),
+            Ok(StatusState::AuthRequired)
+        );
         server.join().unwrap();
     }
     let (addr, server) = reply("401 Unauthorized", "", "", Duration::ZERO);
@@ -142,6 +139,25 @@ fn registration_keeps_the_checkout_and_identity_headers() {
     assert_eq!(serde_json::from_str::<Value>(body).unwrap()["path"], root);
 }
 
+#[test]
+fn desktop_probe_reads_client_activity_and_sends_the_configured_token() {
+    let token = HeaderValue::from_static("Bearer fixture-token");
+    let (addr, server) = reply(
+        "200 OK",
+        "X-Branchline-Mcp-Client-Active: 1\r\n",
+        r#"{"result":{"serverInfo":{"name":"branchline"}}}"#,
+        Duration::ZERO,
+    );
+    assert_eq!(
+        probe(addr, false, Some(&token)),
+        Ok(StatusState::ClientActive)
+    );
+    let request = server.join().unwrap();
+    assert!(request.starts_with("POST /mcp HTTP/1.1\r\n"));
+    assert!(request.contains("x-branchline-mcp: 1\r\n"));
+    assert!(request.contains("Authorization: Bearer fixture-token\r\n"));
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "Run explicitly on idle native Windows to verify the negative-connect improvement"]
@@ -151,7 +167,7 @@ fn unused_loopback_checks_do_not_wait_for_the_http_timeout() {
         let addr = reservation.local_addr().unwrap();
         drop(reservation);
         let started = Instant::now();
-        assert!(matches!(probe(addr, before_launch), Ok(Listener::Free)));
+        assert_eq!(probe(addr, before_launch, None), Ok(StatusState::Stopped));
         assert!(started.elapsed() < Duration::from_millis(150));
     }
 }

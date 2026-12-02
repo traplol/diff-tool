@@ -18,23 +18,27 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const IDENTITY_HEADER: &str = "x-branchline-mcp";
+const CLIENT_ACTIVITY_HEADER: &str = "x-branchline-mcp-client-active";
 
 const REGISTER_PATH: &str = "/desktop/repositories";
+const CLIENT_ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
 
 struct Server {
     repositories: Mutex<BTreeMap<String, PathBuf>>,
     port: u16,
     token: Option<HeaderValue>,
     workers: Arc<Semaphore>,
+    last_client_request: Mutex<Option<Instant>>,
 }
 
-fn normalize_checkout_name(path: &str) -> String {
+pub(crate) fn normalize_checkout_name(path: &str) -> String {
     if cfg!(windows) {
         path.replace('/', "\\")
     } else {
@@ -44,6 +48,45 @@ fn normalize_checkout_name(path: &str) -> String {
 
 fn checkout_name(path: &Path) -> String {
     normalize_checkout_name(&git::path_name(path))
+}
+
+#[cfg(target_os = "linux")]
+fn wsl_checkout_path(path: &str, distro: &str) -> Result<Option<PathBuf>, String> {
+    if !matches!(path.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]) {
+        return Ok(None);
+    }
+    let normalized = path.replace('\\', "/");
+    let share = &normalized[2..];
+    let share = if share
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("?/UNC/"))
+    {
+        &share[6..]
+    } else {
+        share
+    };
+    let mut components = share.splitn(3, '/');
+    let server = components.next().unwrap_or_default();
+    if !["wsl.localhost", "wsl$"]
+        .iter()
+        .any(|host| server.eq_ignore_ascii_case(host))
+    {
+        return Ok(None);
+    }
+    let requested = components
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or("The WSL checkout path needs a distribution name.")?;
+    if !requested.eq_ignore_ascii_case(distro) {
+        return Err(format!(
+            "This MCP server runs in WSL distribution {distro:?}. Start Branchline MCP in {requested:?} to register that checkout."
+        ));
+    }
+    let path = components
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('/');
+    Ok(Some(Path::new("/").join(path)))
 }
 
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
@@ -125,6 +168,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
                 port,
                 token,
                 workers: Arc::new(Semaphore::new(8)),
+                last_client_request: Mutex::new(None),
             });
             axum::serve(
                 listener,
@@ -183,6 +227,8 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<Option<&'a st
 async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Request) -> Response {
     let registration = request.uri().path() == REGISTER_PATH;
     let headers = request.headers();
+    let from_desktop = single_header(headers, IDENTITY_HEADER) == Some(Some("1"));
+    let local_desktop = from_desktop && !headers.contains_key(header::ORIGIN);
     let ip = format!("127.0.0.1:{}", server.port);
     let localhost = format!("localhost:{}", server.port);
     let host_allowed = |host: &str| {
@@ -199,10 +245,7 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if registration
-        && (headers.contains_key(header::ORIGIN)
-            || single_header(headers, IDENTITY_HEADER) != Some(Some("1")))
-    {
+    if registration && !local_desktop {
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(token) = &server.token {
@@ -249,6 +292,32 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
             )
         }
     };
+    if !registration && local_desktop && message["method"] == "initialize" {
+        // Desktop probes do not need a worker slot or a repository snapshot.
+        let mut response = match dispatch(&BTreeMap::new(), message) {
+            Some(result) => json_response(StatusCode::OK, result),
+            None => StatusCode::ACCEPTED.into_response(),
+        };
+        if server
+            .last_client_request
+            .lock()
+            .unwrap()
+            .is_some_and(|last| last.elapsed() < CLIENT_ACTIVITY_WINDOW)
+        {
+            response
+                .headers_mut()
+                .insert(CLIENT_ACTIVITY_HEADER, HeaderValue::from_static("1"));
+        }
+        return response;
+    }
+    if !registration
+        && !local_desktop
+        && message["jsonrpc"] == "2.0"
+        && message.get("id").is_some()
+        && message["method"].is_string()
+    {
+        *server.last_client_request.lock().unwrap() = Some(Instant::now());
+    }
     let Ok(permit) = server.workers.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -272,10 +341,16 @@ async fn endpoint(State(server): State<Arc<Server>>, request: axum::extract::Req
 }
 
 fn register_repository(server: &Server, message: &Value) -> Result<String, String> {
-    let path = message["path"]
+    let raw_path = message["path"]
         .as_str()
         .ok_or("Expected a checkout path.")?;
-    let path = PathBuf::from(git::path_arg(path)?);
+    let path = PathBuf::from(git::path_arg(raw_path)?);
+    #[cfg(target_os = "linux")]
+    let path = if let Ok(distro) = std::env::var("WSL_DISTRO_NAME") {
+        wsl_checkout_path(raw_path, &distro)?.unwrap_or(path)
+    } else {
+        path
+    };
     if !path.is_absolute() {
         return Err("Expected an absolute checkout path.".into());
     }
@@ -373,4 +448,87 @@ fn dispatch(repositories: &BTreeMap<String, PathBuf>, message: Value) -> Option<
         _ => return Some(error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+
+    #[test]
+    fn status_tracks_authenticated_client_requests_but_ignores_desktop_probes() {
+        let server = Arc::new(Server {
+            repositories: Mutex::new(BTreeMap::new()),
+            port: 8765,
+            token: Some(HeaderValue::from_static("Bearer fixture-token")),
+            workers: Arc::new(Semaphore::new(1)),
+            last_client_request: Mutex::new(None),
+        });
+        let call = |desktop, authorized, body| {
+            let mut request = Request::post("/mcp")
+                .header("Host", "127.0.0.1:8765")
+                .header("Content-Type", "application/json");
+            if desktop {
+                request = request.header(IDENTITY_HEADER, "1");
+            }
+            if authorized {
+                request = request.header("Authorization", "Bearer fixture-token");
+            }
+            endpoint(
+                State(server.clone()),
+                request.body(Body::from(body)).unwrap(),
+            )
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+            let activity = || async {
+                let response = call(true, true, initialize).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                response.headers().contains_key(CLIENT_ACTIVITY_HEADER)
+            };
+            let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+            assert_eq!(
+                call(false, false, ping).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert!(!activity().await);
+            assert!(!activity().await);
+            assert_eq!(
+                call(false, true, ping).await.status(),
+                StatusCode::OK
+            );
+            let _busy = server.workers.try_acquire().unwrap();
+            assert!(activity().await);
+            *server.last_client_request.lock().unwrap() =
+                Instant::now().checked_sub(CLIENT_ACTIVITY_WINDOW);
+            assert!(!activity().await);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn routes_windows_wsl_shares_to_linux_paths_in_the_same_distribution() {
+        for path in [
+            r"//wsl.localhost/Ubuntu-26.04\home/User/My repo",
+            r"\\wsl$\ubuntu-26.04\home\User\My repo",
+            r"\\?\UNC\wsl.localhost\Ubuntu-26.04\home\User\My repo",
+        ] {
+            assert_eq!(
+                wsl_checkout_path(path, "Ubuntu-26.04").unwrap(),
+                Some(PathBuf::from("/home/User/My repo"))
+            );
+        }
+        assert_eq!(
+            wsl_checkout_path("/home/user/back\\slash", "Ubuntu-26.04").unwrap(),
+            None
+        );
+        assert!(
+            wsl_checkout_path(r"\\wsl$\Debian\home\user", "Ubuntu-26.04")
+                .unwrap_err()
+                .contains("This MCP server runs in WSL distribution")
+        );
+    }
 }

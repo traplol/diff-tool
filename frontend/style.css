@@ -1319,7 +1319,9 @@ footer {
   font-size: 11px;
   color: var(--muted);
 }
-footer .local {
+footer .local,
+#mcp-status {
+  flex: none;
   white-space: nowrap;
   font-weight: 600;
 }
@@ -1330,6 +1332,18 @@ footer i {
   border-radius: 50%;
   background: #30834b;
   margin-right: 6px;
+}
+#mcp-status i {
+  background: #77747d;
+}
+#mcp-status:is([data-state="running"], [data-state="client_active"]) i {
+  background: #30834b;
+}
+#mcp-status[data-state="auth_required"] i {
+  background: #8a610c;
+}
+#mcp-status[data-state="unavailable"] i {
+  background: #a4252f;
 }
 #status {
   white-space: nowrap;

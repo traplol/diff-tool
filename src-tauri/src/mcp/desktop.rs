@@ -1,6 +1,10 @@
 //! Ensure desktop windows share a local MCP listener.
-use super::{configured_port, configured_token, IDENTITY_HEADER, REGISTER_PATH};
+use super::{
+    configured_port, configured_token, CLIENT_ACTIVITY_HEADER, IDENTITY_HEADER, REGISTER_PATH,
+};
 use crate::{config, git};
+use axum::http::HeaderValue;
+use serde::Serialize;
 use serde_json::Value;
 use std::{
     io::{self, Read, Write},
@@ -11,16 +15,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-enum Listener {
-    Free,
-    Branchline,
+fn has_flag(headers: &str, flag: &str) -> bool {
+    headers.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, value)| name.eq_ignore_ascii_case(flag) && value.trim() == "1")
+    })
 }
 
-fn probe(addr: SocketAddr, before_launch: bool) -> Result<Listener, String> {
+fn probe(
+    addr: SocketAddr,
+    before_launch: bool,
+    token: Option<&HeaderValue>,
+) -> Result<StatusState, String> {
     // Release this reservation before spawning. Never bind while the child is
     // starting, because it must be able to claim the listener itself.
     if before_launch && TcpListener::bind(addr).is_ok() {
-        return Ok(Listener::Free);
+        return Ok(StatusState::Stopped);
     }
     let timeout = Duration::from_millis(350);
     let connect_timeout = if before_launch {
@@ -31,7 +41,7 @@ fn probe(addr: SocketAddr, before_launch: bool) -> Result<Listener, String> {
     let stream = match TcpStream::connect_timeout(&addr, connect_timeout) {
         Ok(stream) => stream,
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-            return Ok(Listener::Free)
+            return Ok(StatusState::Stopped)
         }
         // Winsock can time out connecting to a free loopback port. Confirm
         // availability before launching, and let the child bind during startup.
@@ -39,7 +49,7 @@ fn probe(addr: SocketAddr, before_launch: bool) -> Result<Listener, String> {
             if error.kind() == io::ErrorKind::TimedOut
                 && (!before_launch || TcpListener::bind(addr).is_ok()) =>
         {
-            return Ok(Listener::Free)
+            return Ok(StatusState::Stopped)
         }
         Err(error) => return Err(format!("Could not check MCP at {addr}: {error}")),
     };
@@ -50,17 +60,19 @@ fn probe(addr: SocketAddr, before_launch: bool) -> Result<Listener, String> {
             addr.port()
         )
     };
-    let response = exchange(stream, addr, "/mcp", "", request, timeout).map_err(|_| occupied())?;
+    let response = exchange(
+        stream,
+        addr,
+        "/mcp",
+        &desktop_headers(token)?,
+        request,
+        timeout,
+    )
+    .map_err(|_| occupied())?;
     let response = std::str::from_utf8(&response).map_err(|_| occupied())?;
     let (headers, body) = response.split_once("\r\n\r\n").ok_or_else(occupied)?;
-    if headers.starts_with("HTTP/1.1 401 ")
-        && headers.lines().any(|line| {
-            line.split_once(':').is_some_and(|(name, value)| {
-                name.eq_ignore_ascii_case(IDENTITY_HEADER) && value.trim() == "1"
-            })
-        })
-    {
-        return Ok(Listener::Branchline);
+    if headers.starts_with("HTTP/1.1 401 ") && has_flag(headers, IDENTITY_HEADER) {
+        return Ok(StatusState::AuthRequired);
     }
     if !headers.starts_with("HTTP/1.1 200 ") {
         return Err(occupied());
@@ -69,7 +81,48 @@ fn probe(addr: SocketAddr, before_launch: bool) -> Result<Listener, String> {
     if message["result"]["serverInfo"]["name"] != "branchline" {
         return Err(occupied());
     }
-    Ok(Listener::Branchline)
+    Ok(if has_flag(headers, CLIENT_ACTIVITY_HEADER) {
+        StatusState::ClientActive
+    } else {
+        StatusState::Running
+    })
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StatusState {
+    Stopped,
+    Running,
+    ClientActive,
+    AuthRequired,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Status {
+    port: u16,
+    state: StatusState,
+    detail: Option<String>,
+}
+
+pub(crate) fn status() -> Result<Status, String> {
+    let settings = config::read(&config::path()?)?.unwrap_or_default();
+    let port = configured_port(&settings)?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let (state, detail) =
+        match configured_token().and_then(|token| probe(addr, false, token.as_ref())) {
+            Ok(StatusState::Stopped) if !settings.mcp_auto_start => (
+                StatusState::Stopped,
+                Some("Automatic MCP startup is disabled.".into()),
+            ),
+            Ok(state) => (state, None),
+            Err(error) => (StatusState::Unavailable, Some(error)),
+        };
+    Ok(Status {
+        port,
+        state,
+        detail,
+    })
 }
 
 fn exchange(
@@ -92,13 +145,18 @@ fn exchange(
     Ok(response)
 }
 
-fn register(addr: SocketAddr, root: &str) -> Result<(), String> {
-    let token = configured_token()?;
+fn desktop_headers(token: Option<&HeaderValue>) -> Result<String, String> {
     let mut headers = format!("{IDENTITY_HEADER}: 1\r\n");
     if let Some(token) = &token {
         let token = token.to_str().map_err(|e| e.to_string())?;
         headers.push_str(&format!("Authorization: {token}\r\n"));
     }
+    Ok(headers)
+}
+
+fn register(addr: SocketAddr, root: &str) -> Result<(), String> {
+    let token = configured_token()?;
+    let headers = desktop_headers(token.as_ref())?;
     let request = serde_json::json!({"path": root}).to_string();
     let mut attempts = 0;
     let response = loop {
@@ -159,7 +217,7 @@ pub fn ensure_running(root: &str) -> Result<(), String> {
     }
     let port = configured_port(&settings)?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    if let Listener::Branchline = probe(addr, true)? {
+    if probe(addr, true, None)? != StatusState::Stopped {
         return register(addr, root);
     }
 
@@ -186,16 +244,16 @@ pub fn ensure_running(root: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not start Branchline MCP: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let result = loop {
-        match probe(addr, false) {
-            Ok(Listener::Branchline) => break register(addr, root),
-            Ok(Listener::Free) if Instant::now() < deadline => {
+        match probe(addr, false, None) {
+            Ok(StatusState::Stopped) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(60));
             }
-            Ok(Listener::Free) => {
+            Ok(StatusState::Stopped) => {
                 break Err(format!(
                     "Branchline MCP did not start on port {port} in time."
                 ))
             }
+            Ok(_) => break register(addr, root),
             Err(error) => break Err(error),
         }
     };

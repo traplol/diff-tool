@@ -67,6 +67,13 @@ async fn save_markdown(app: AppHandle, content: String) -> Result<bool, String> 
 }
 
 #[tauri::command]
+async fn mcp_status() -> Result<mcp::desktop::Status, String> {
+    tauri::async_runtime::spawn_blocking(mcp::desktop::status)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn workspace(
     app: AppHandle,
     request: service::Request,
@@ -79,12 +86,14 @@ async fn workspace(
             .lock()
             .map_err(|_| "Reopen Branchline to reload the review.")?
             .execute(request, snapshot)?;
-        if opening {
-            if let Some(root) = result["repo"]["root"].as_str() {
+        if let Some(root) = result["repo"]["root"].as_str() {
+            let display_path = mcp::normalize_checkout_name(root);
+            if opening {
                 if let Err(error) = mcp::desktop::ensure_running(root) {
                     result["mcp_warning"] = serde_json::json!(error);
                 }
             }
+            result["repo_display_path"] = serde_json::json!(display_path);
         }
         Ok(result)
     })
@@ -133,6 +142,7 @@ pub fn run() {
             startup_path,
             choose_repository,
             save_markdown,
+            mcp_status,
             search::search_review,
             workspace
         ])
