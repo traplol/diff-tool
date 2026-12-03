@@ -6,7 +6,7 @@ import {
   labelPath,
   refName,
   spans,
-  suggestionSource,
+  validateReplacement,
 } from "./review-ui.js";
 
 export const $ = (id) => document.getElementById(id);
@@ -43,7 +43,7 @@ export function refreshOpenComment(notes) {
 }
 const memoryDrafts = new Map();
 
-function draftStorage(kind, key) {
+export function draftStorage(kind, key) {
   const id = "branchline:draft:v1:" + kind + ":" + key;
   return {
     load() {
@@ -115,7 +115,7 @@ function action(title, fn, cls) {
 function close() {
   dlg().close();
 }
-function inputArea(parent, title, text, rows) {
+export function inputArea(parent, title, text, rows) {
   const label = el("label", title);
   const field = el("textarea");
   field.value = text;
@@ -315,15 +315,7 @@ export function compose(note, callbacks, draftKey) {
     suggestion ? "Save suggestion" : "Save comment",
     async () => {
       if (!suggestion && !message.value.trim()) throw Error("Enter a comment.");
-      if (
-        code &&
-        !code.readOnly &&
-        code.value &&
-        code.value === suggestionSource(note)
-      )
-        throw Error(
-          "Edit the replacement or clear it to propose deleting the lines.",
-        );
+      if (code && !code.readOnly) validateReplacement(note, code.value);
       await finish(() => callbacks.save(message.value, code?.value));
     },
     "primary",
@@ -341,11 +333,7 @@ export function compose(note, callbacks, draftKey) {
   (code && !applied ? code : message).focus();
 }
 
-export function composeReply(note, save, draftKey, reply) {
-  const body = dialog(reply ? "Edit reply" : "Reply to comment", "popover");
-  body.append(el("code", labelPath(note.path)));
-  if (note.body) body.append(el("p", note.body));
-  appendReplies(body, note);
+export function replyFields(body, draftKey, { reply, label = "Reply" } = {}) {
   const authors = draftStorage("reply-author", "user");
   const drafts = draftStorage("reply", draftKey);
   const draft = drafts.load();
@@ -355,28 +343,47 @@ export function composeReply(note, save, draftKey, reply) {
   name.maxLength = 120;
   name.value = reply?.author ?? draft?.author ?? authors.load() ?? "";
   name.readOnly = Boolean(reply);
-  const author = el("label", "Author", "reply-author");
+  const author = el("label", reply ? "Author" : "Your name", "reply-author");
   author.append(name);
   body.append(author);
-  const message = inputArea(body, "Reply", draft?.body ?? reply?.body ?? "", 3);
-  name.oninput = message.oninput = () => {
+  const message = inputArea(body, label, draft?.body ?? reply?.body ?? "", 3);
+  const remember = name.oninput = message.oninput = () => {
     drafts.write(message.value ? { author: name.value, body: message.value } : null);
   };
+  return {
+    name,
+    message,
+    remember,
+    async submit(save) {
+      name.readOnly = message.readOnly = true;
+      try {
+        await save(name.value, message.value);
+        if (!reply) authors.write(name.value.trim());
+        drafts.write(null);
+        message.value = "";
+      } finally {
+        name.readOnly = Boolean(reply);
+        message.readOnly = false;
+      }
+    },
+  };
+}
 
+export function composeReply(note, save, draftKey, reply) {
+  const body = dialog(reply ? "Edit reply" : "Reply to comment", "popover");
+  body.append(el("code", labelPath(note.path)));
+  if (note.body) body.append(el("p", note.body));
+  appendReplies(body, note);
+  const fields = replyFields(body, draftKey, { reply });
   const cancel = action("Cancel", close);
   const topClose = dlg().querySelector(".dialog-top button");
   const send = action(reply ? "Save reply" : "Post reply", async () => {
     cancel.disabled = topClose.disabled = true;
-    name.readOnly = message.readOnly = true;
     try {
-      await save(name.value, message.value);
-      if (!reply) authors.write(name.value.trim());
-      drafts.write(null);
+      await fields.submit(save);
       close();
     } finally {
       cancel.disabled = topClose.disabled = false;
-      name.readOnly = Boolean(reply);
-      message.readOnly = false;
     }
   }, "primary");
   dlg().oncancel = (event) => {
@@ -388,7 +395,7 @@ export function composeReply(note, save, draftKey, reply) {
       send.click();
     }
   };
-  (name.value ? message : name).focus();
+  (fields.name.value ? fields.message : fields.name).focus();
 }
 export function preview(drafts, copy, save, draftKey) {
   const body = dialog("Markdown preview", "preview");

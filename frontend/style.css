@@ -882,6 +882,131 @@ h1 {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#comments .table-wrap:has(+ .panel-footer + .comment-thread:not([hidden])) {
+  flex: 0 1 auto;
+  min-height: 4rem;
+  max-height: 33%;
+}
+#note-table td {
+  padding-block: 6px;
+}
+#comments .panel-footer {
+  flex-wrap: wrap;
+  padding-block: 6px;
+  background: var(--subtle);
+}
+.comment-thread {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--line);
+}
+.thread-header {
+  margin-bottom: 8px;
+}
+.thread-header h2 {
+  font: 600 14px/1.5 var(--mono);
+  overflow-wrap: anywhere;
+}
+.thread-meta {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.thread-content {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: 16px;
+  align-items: start;
+  container-type: inline-size;
+}
+@container (min-width: 39rem) {
+  .thread-code {
+    position: sticky;
+    top: 0;
+  }
+}
+.thread-code-block h3 {
+  margin: 0;
+  font-size: 13px;
+}
+.thread-code-block pre {
+  overflow: auto;
+  max-height: 17rem;
+  margin: 4px 0 12px;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--subtle);
+  font: 12px/1.5 var(--mono);
+}
+.thread-conversation {
+  min-width: 0;
+}
+.thread-conversation > button {
+  float: inline-end;
+  margin: 0 0 4px 8px;
+}
+.thread-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.thread-replies,
+.thread-composer {
+  clear: both;
+}
+.thread-form {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.thread-composer {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.thread-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+.thread-form textarea,
+.thread-form input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+}
+.thread-composer .reply-author {
+  display: flex;
+  align-items: center;
+}
+.thread-composer .reply-author input {
+  width: 10rem;
+}
+.thread-form textarea {
+  resize: vertical;
+}
+.thread-form input {
+  max-width: 16rem;
+  border: 1px solid #bfbfc3;
+  border-radius: 4px;
+}
+.thread-form .thread-replacement {
+  font-family: var(--mono);
+}
+.thread-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.thread-error {
+  color: #9a2626;
+  font-size: 13px;
+}
+.thread-error:empty {
+  display: none;
+}
 .empty,
 .panel td.empty {
   color: var(--muted);

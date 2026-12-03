@@ -320,6 +320,11 @@ def exercise(d, repo, screenshot):
     check_rapid_switch_scroll(d)
     d.click("[data-tab='Comments']")
     d.expect_text("#note-table", "Confirm the metrics capacity")
+    d.expect_text(".thread-code pre", "capacity = three")
+    d.click("#reply-comment")
+    d.fill(".thread-composer textarea", "checked from the comments tab")
+    d.click(".thread-composer button", "Post reply")
+    d.expect_text(".thread-replies", "checked from the comments tab")
     d.double_click("#note-table tbody tr", "Confirm the metrics capacity")
     d.expect_text(f"{NOTES} .bl-body", "Confirm the metrics capacity")
     d.wait("!document.querySelector('dialog[open]') && document.querySelector('#comments').hidden")
@@ -337,11 +342,12 @@ def exercise(d, repo, screenshot):
     d.pointer_click("#note-table tbody tr", "Confirm the metrics capacity", button=2)
     d.click("[role=menuitem]", "Edit comment")
     d.wait(
-        "document.querySelector('dialog[open] textarea')?.value.includes('Confirm the metrics capacity')"
+        "document.querySelector('.thread-form:not(.thread-composer) textarea')?.value.includes('Confirm the metrics capacity')"
+        " && !document.querySelector('dialog[open]')"
     )
     edited_comment = "use the documented metrics capacity"
-    d.fill("dialog textarea", edited_comment)
-    d.click("#dialog-actions button", "Save", False)
+    d.fill(".thread-form:not(.thread-composer) textarea", edited_comment)
+    d.click(".thread-form:not(.thread-composer) button", "Save comment")
     d.expect_text("#note-table", edited_comment)
     d.click("#note-table tbody td", edited_comment, False)
     (repo / "cache.txt").write_text("capacity = six\n", encoding="utf-8")

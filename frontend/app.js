@@ -9,6 +9,7 @@ import {
 import { localPaletteHits, metadataHits, setupSearchPalette } from "./search-palette.js";
 import { icon } from "./icons.js";
 import { monitorMcpStatus } from "./mcp-status.js";
+import { createCommentThread } from "./comment-thread.js";
 import "./editor.css";
 import {
   $,
@@ -63,6 +64,7 @@ let historyIndex = -1;
 let historyBusy = false;
 const files = () => state?.comparison?.files ?? [];
 const currentFile = () => files()[fileIndex];
+const commentThread = createCommentThread($("comment-thread"));
 const names = ["Changes", "Commits", "Comments"];
 for (const node of document.querySelectorAll("[data-icon]"))
   node.replaceWith(icon(node.dataset.icon));
@@ -175,6 +177,7 @@ function captureLocation() {
     openFilter,
     scope: $("scope").value,
     scroll: tableScroll()?.scrollTop,
+    threadScroll: tab === "Comments" ? $("comment-thread").scrollTop : undefined,
   };
 }
 
@@ -239,6 +242,7 @@ async function traverseHistory(direction) {
       await editor?.restoreHistoryPosition(location.position);
     const table = tableScroll();
     if (table) table.scrollTop = location.scroll ?? 0;
+    if (tab === "Comments") $("comment-thread").scrollTop = location.threadScroll ?? 0;
     if (tab === "Changes") revealFileInTree(fileIndex);
     historyIndex = index;
   } finally {
@@ -761,13 +765,18 @@ async function refreshNotes() {
     notesPollInFlight = false;
   }
 }
-function editNote(note) {
-  const snapshot = state.snapshot;
-  const draftKey = JSON.stringify([
+function commentEditKey(note) {
+  return JSON.stringify([
     state.repo.root,
     state.live_wsl_review ? "wsl-edit" : "edit",
     note.id,
   ]);
+}
+function replyKey(note, reply) {
+  return JSON.stringify([state.repo.root, state.live_wsl_review, note.id, ...(reply ? [reply.id] : [])]);
+}
+function editNote(note) {
+  const snapshot = state.snapshot;
   compose(
     note,
     {
@@ -776,16 +785,15 @@ function editNote(note) {
       remove: () => update("delete", { id: note.id }, snapshot),
       replyAction: handle(noteAction),
     },
-    draftKey,
+    commentEditKey(note),
   );
 }
 function replyToNote(note, reply) {
   const snapshot = state.snapshot;
-  const key = JSON.stringify([state.repo.root, state.live_wsl_review, note.id, ...(reply ? [reply.id] : [])]);
   const save = (author, body) => reply
     ? update("edit_reply", { id: note.id, reply_id: reply.id, expected_body: reply.body, body }, snapshot)
     : update("reply", { id: note.id, author, body }, snapshot);
-  composeReply(note, save, key, reply);
+  composeReply(note, save, replyKey(note, reply), reply);
 }
 async function noteAction(action, projected, reply) {
   const note = state.notes.find((n) => n.id === projected.id);
@@ -909,14 +917,28 @@ function renderComments() {
     activate(b, b.textContent === openFilter);
   const select = (id) => {
     selectedNote = id;
-    for (const row of body.rows)
-      row.classList.toggle("selected", Number(row.dataset.id) === id);
+    for (const row of body.rows) {
+      const active = row.dataset.id != null && Number(row.dataset.id) === id;
+      row.classList.toggle("selected", active);
+      if (active) row.setAttribute("aria-current", "true");
+      else row.removeAttribute("aria-current");
+    }
     const n = rows.find((n) => n.id === id);
-    $("open-comment").disabled = !n;
     $("reply-comment").disabled = !n;
+    $("jump-to-comment").disabled = !n;
     $("show-diff").disabled = !n;
     $("toggle-resolved").disabled = !n;
     $("toggle-resolved").textContent = n?.resolved ? "Reopen" : "Resolve";
+    const snapshot = state.snapshot;
+    commentThread.show(n && {
+      note: n,
+      editKey: commentEditKey(n),
+      replyKey: replyKey(n),
+      saveComment: (original, body, suggestion) =>
+        update("edit", { original, body, suggestion }, snapshot),
+      saveReply: (author, body) => update("reply", { id: n.id, author, body }, snapshot),
+      onReplyAction: handle(noteAction),
+    });
   };
   body.replaceChildren(
     ...rows.map((n) => {
@@ -931,14 +953,23 @@ function renderComments() {
       const shown = commentRow(n, destination);
       row.append(el("td", shown.path, "comment-path"));
       if (entire) row.append(el("td", shown.comparison, "comment-range"));
-      const summary = el("td", shown.summary, "comment-summary");
+      const summary = el("td");
       summary.title = shown.summary;
+      summary.append(el("div", shown.summary, "comment-summary"));
+      const replyCount = n.replies?.length || 0;
+      const conversation = [n.author, replyCount && `${replyCount} ${replyCount === 1 ? "reply" : "replies"}`]
+        .filter(Boolean).join(" · ");
+      if (conversation) summary.append(el("div", conversation, "thread-meta"));
       row.append(el("td", shown.lines, "comment-range"), chip, summary);
       row.onclick = row.onfocus = () => select(n.id);
       const jump = handle(() => jumpToNote(n));
       const openMenu = (position) => {
         select(n.id);
-        commentContextMenu(position, n, handle(noteAction), { jump });
+        commentContextMenu(position, n, handle((action, note) => {
+          if (action === "edit") return commentThread.editComment();
+          if (action === "reply") return commentThread.focusReply();
+          return noteAction(action, note);
+        }), { jump });
       };
       row.ondblclick = jump;
       row.oncontextmenu = (e) => {
@@ -946,6 +977,13 @@ function renderComments() {
         openMenu(e);
       };
       row.onkeydown = (e) => {
+        const adjacent = e.key === "ArrowDown" ? row.nextElementSibling
+          : e.key === "ArrowUp" ? row.previousElementSibling : null;
+        if (adjacent) {
+          e.preventDefault();
+          adjacent.focus();
+          return;
+        }
         if (e.key === "Enter") jump();
         if (!isContextMenuKey(e)) return;
         e.preventDefault();
@@ -1197,13 +1235,10 @@ on("toggle-resolved", () => {
   const n = state.notes.find((n) => n.id === selectedNote);
   if (n) return update("resolve", { id: n.id, value: !n.resolved });
 });
-on("open-comment", () => {
+on("reply-comment", () => commentThread.focusReply());
+on("jump-to-comment", () => {
   const n = state.notes.find((n) => n.id === selectedNote);
-  if (n) editNote(n);
-});
-on("reply-comment", () => {
-  const n = state.notes.find((n) => n.id === selectedNote);
-  if (n) replyToNote(n);
+  if (n) return jumpToNote(n);
 });
 on("show-diff", () => {
   const n = state.notes.find((n) => n.id === selectedNote);

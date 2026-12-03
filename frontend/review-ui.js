@@ -132,6 +132,11 @@ export function suggestionSource(note) {
     .join("\n");
 }
 
+export function validateReplacement(note, replacement) {
+  if (replacement && replacement === suggestionSource(note))
+    throw Error("Edit the replacement or clear it to propose deleting the lines.");
+}
+
 export function noteDestination(state, note) {
   // Prefer the current comparison, then the working tree, then the note's branch.
   const score = (d) =>
@@ -207,7 +212,7 @@ export function setFold(folds, note, collapsed) {
   else folds.set(note.id, collapsed);
 }
 
-export function appendReplies(container, note, onAction) {
+export function appendReplies(container, note, onAction, onAddress) {
   if (!Array.isArray(note.replies) || !note.replies.length) return;
   const replies = document.createElement("ul");
   replies.className = "comment-replies";
@@ -219,6 +224,14 @@ export function appendReplies(container, note, onAction) {
     author.textContent = reply.author;
     body.textContent = reply.body;
     item.append(author);
+    if (onAddress && reply.author) {
+      const address = document.createElement("button");
+      address.type = "button";
+      address.textContent = "Reply";
+      address.setAttribute("aria-label", "Reply to " + reply.author);
+      address.onclick = () => onAddress(reply.author);
+      item.append(address);
+    }
     if (onAction && Number.isInteger(reply.id)) {
       for (const [label, action] of [["Edit reply", "edit-reply"], ["Delete reply", "delete-reply"]]) {
         const button = document.createElement("button");
